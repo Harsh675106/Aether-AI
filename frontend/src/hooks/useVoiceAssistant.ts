@@ -1,6 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 
 import { AetherVoiceEngine } from "@/voice/engine";
+import { setTranscriptionLanguageHint } from "@/voice/providers";
+import { useSettingsStore } from "@/stores/settingsStore";
 import type { VoiceChatTransport, VoiceState } from "@/voice/types";
 
 const createInitialState = (): VoiceState => ({
@@ -61,6 +63,18 @@ export function useVoiceAssistant(
       void engine?.stop();
     };
   }, []);
+
+  // Keep the engine in sync with the Settings panel.
+  const settings = useSettingsStore((store) => store.settings);
+  useEffect(() => {
+    engineRef.current?.updateSettings({
+      speechRate: settings.speechRate,
+      speechPitch: settings.speechPitch,
+      voiceName: settings.voiceName,
+      continuousListening: settings.continuousListening,
+    });
+    setTranscriptionLanguageHint(settings.transcriptionLanguage);
+  }, [settings]);
 
   const controls = useMemo(
     () => ({

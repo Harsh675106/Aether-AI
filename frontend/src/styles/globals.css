@@ -4,6 +4,9 @@
 @import "./effects.css";
 @import "./glass.css";
 @import "./scrollbar.css";
+@import "./aether.css";
+@import "./dock.css";
+@import "./panels.css";
 
 @tailwind base;
 @tailwind components;

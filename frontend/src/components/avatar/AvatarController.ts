@@ -48,7 +48,8 @@ export class AvatarController {
     this.animationEngine = new AnimationEngine();
 
     // Default skins loading
-    void this.assetManager.loadSkin("default");
+    // Skins are optional (the 3D core does not need bitmap assets).
+    this.assetManager.loadSkin("default").catch(() => undefined);
 
     // Start requestAnimationFrame loop
     this.startLoop();

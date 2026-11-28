@@ -4,23 +4,18 @@ FastAPI backend foundation for Aether AI using Python 3.13, Pydantic v2, SQLAlch
 
 ## Structure
 
-- `app/api/` - HTTP routers and versioned API surface.
-- `app/videos/` - SearXNG video search, result normalization, command routing, and saved-video storage.
-- `app/core/` - Application lifecycle, dependency injection, logging, and security.
-- `app/agents/` - Agent interfaces and orchestration placeholders.
-- `app/tools/` - Tool registry interfaces.
-- `app/memory/` - Memory manager interfaces.
-- `app/rag/` - Retrieval interfaces.
-- `app/database/` - SQLAlchemy, Alembic, PostgreSQL, Redis, and ChromaDB configuration boundaries.
-- `app/models/` - ORM models.
-- `app/schemas/` - Pydantic schemas.
-- `app/services/` - Application services.
-- `app/repositories/` - Data access interfaces and implementations.
-- `app/config/` - Runtime configuration helpers.
-- `app/utils/` - Shared utilities.
-- `app/middleware/` - HTTP middleware.
-- `app/plugins/` - MCP-compatible plugin architecture placeholders.
-- `app/workers/` - Background worker placeholders.
+- `app/api/` - Versioned HTTP routes (`/api/v1`).
+- `app/auth/` - Local accounts: bcrypt passwords, session tokens, the signed-in-user dependency.
+- `app/chat/` - Intent routing, orchestration, prompt building, long-term memory recall.
+- `app/memory/` - Chat history store (PostgreSQL) and ChromaDB memories, fact extraction rules.
+- `app/browser/`, `app/youtube/`, `app/videos/`, `app/images/`, `app/web/` - Floating-browser automation, media and web search.
+- `app/voice/` - Local Faster-Whisper transcription and voice commands.
+- `app/models/` - SQLAlchemy models; migrations live in `alembic/`.
+- `app/core/` - Settings, data paths, logging, dependency container.
+- `app/monitoring/`, `app/middleware/` - Live activity events and request handling.
+- `app/agents/`, `app/tools/`, `app/llm/` - Browser planner, tool registry, Ollama provider.
+- `app/plugins/`, `app/rag/`, `app/workflow/`, `app/security/` - Extension points (placeholders).
+- `run_backend.py`, `aether-backend.spec`, `scripts/build-backend.ps1` - Packaged backend (see ../production.md).
 
 ## Local voice engine
 

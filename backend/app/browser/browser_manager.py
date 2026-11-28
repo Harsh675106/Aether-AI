@@ -6,7 +6,6 @@ and state into the existing Aether Floating Browser.
 """
 from __future__ import annotations
 
-import asyncio
 from typing import Any
 
 from app.browser.browser_automation import BrowserAutomation
@@ -17,9 +16,8 @@ from app.browser.browser_interaction import BrowserInteraction
 from app.browser.browser_navigation import BrowserNavigation
 from app.browser.browser_registry import set_global_browser_manager
 from app.browser.browser_session import BrowserSessionManager
-from app.browser.browser_state import BrowserSystemState
-from app.browser.models import BrowserActionRequest, BrowserLayoutMode, SnapPosition
-from app.browser.schemas import BrowserState, TabInfo
+from app.browser.models import BrowserActionRequest, BrowserLayoutMode
+from app.browser.schemas import BrowserState
 from app.core.logging import get_logger
 from app.core.settings import Settings
 from app.monitoring.service import MonitoringService
@@ -140,6 +138,18 @@ class BrowserManager:
     async def click_element(self, selector: str) -> bool:
         """Clicks an element matching the selector in the active floating browser."""
         return await self.interaction.click_element(selector)
+
+    async def click_text(self, text: str) -> bool:
+        """Clicks the first visible button/link/element whose text matches."""
+        return await self.interaction.click_text(text)
+
+    async def fill_search(self, text: str, *, submit: bool = True) -> bool:
+        """Types into the page's main search box (or focused field) and submits."""
+        return await self.interaction.fill_search(text, submit=submit)
+
+    async def press_key(self, key: str) -> bool:
+        """Presses a keyboard key on the active page."""
+        return await self.interaction.press_key(key)
 
     async def type_text(self, selector: str, text: str) -> bool:
         """Types text into an element matching the selector in the active floating browser."""

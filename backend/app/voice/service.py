@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import os
-import tempfile
+import re
 import threading
 import time
 from typing import Any
@@ -25,6 +26,30 @@ av.open = _compat_av_open
 
 logger = get_logger(__name__)
 MIN_AUDIO_BYTES = 100
+FINAL_LOCK_TIMEOUT_SECONDS = 15.0
+
+# Phrases Whisper produces from silence/background noise (YouTube-subtitle artefacts).
+ALWAYS_HALLUCINATED = {
+    "you",
+    "thanks for watching",
+    "thank you for watching",
+    "thank you so much for watching",
+    "thanks for watching and see you next time",
+    "please subscribe",
+    "like and subscribe",
+    "bye",
+    "bye bye",
+}
+HALLUCINATION_PREFIXES = (
+    "subtitles by",
+    "subtitle by",
+    "transcribed by",
+    "transcription by",
+    "captions by",
+    "amaraorg",
+    "translated by",
+)
+SOMETIMES_HALLUCINATED = {"thank you", "thanks", "okay", "ok"}
 
 
 class VoiceTranscriptionBusyError(RuntimeError):
@@ -43,6 +68,8 @@ class VoiceService:
         self.device = getattr(self.settings, "voice_device", "cpu")
         self.compute_type = getattr(self.settings, "voice_compute_type", "int8")
         self.cpu_threads = getattr(self.settings, "voice_cpu_threads", 4)
+        self.beam_size = getattr(self.settings, "voice_beam_size", 2)
+        self.initial_prompt = getattr(self.settings, "voice_initial_prompt", "")
         self._model: Any | None = None
         self._model_error: str | None = None
         self._init_lock = threading.Lock()
@@ -108,88 +135,155 @@ class VoiceService:
         self,
         audio_bytes: bytes,
         filename: str = "audio.webm",
+        *,
+        language: str | None = None,
+        mode: str = "final",
     ) -> VoiceTranscriptionResponse:
         """Transcribe audio bytes asynchronously using Faster-Whisper in a worker thread."""
         if not audio_bytes or len(audio_bytes) < MIN_AUDIO_BYTES:
-            return VoiceTranscriptionResponse(
-                text="",
-                language="en",
-                language_probability=0.0,
-                duration=0.0,
-                executed_command=False,
-            )
+            return _empty_response()
 
         if self._model is None:
             if self._model_error:
                 raise RuntimeError(f"Speech model failed to load: {self._model_error}")
             raise RuntimeError("Speech model is still loading. Please try again shortly.")
 
-        return await asyncio.to_thread(self._transcribe_sync, audio_bytes, filename)
+        return await asyncio.to_thread(
+            self._transcribe_sync, audio_bytes, filename, language=language, mode=mode
+        )
 
     def _transcribe_sync(
         self,
         audio_bytes: bytes,
         filename: str,
+        *,
+        language: str | None = None,
+        mode: str = "final",
     ) -> VoiceTranscriptionResponse:
         if not audio_bytes or len(audio_bytes) < MIN_AUDIO_BYTES:
-            return VoiceTranscriptionResponse(
-                text="",
-                language="en",
-                language_probability=0.0,
-                duration=0.0,
-                executed_command=False,
-            )
+            return _empty_response()
 
         model = self._model
         if model is None:
             raise RuntimeError("Speech model is not loaded.")
 
-        # Write audio bytes to a temporary file for PyAV/ctranslate2 decoding
-        suffix = os.path.splitext(filename)[1] or ".webm"
-        with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp_file:
-            tmp_path = tmp_file.name
-            tmp_file.write(audio_bytes)
+        is_partial = mode == "partial"
+        language_hint = _normalize_language(language)
 
+        # Partial (live) transcriptions are best-effort: never queue them behind a
+        # final transcription. Final transcriptions wait briefly for the lock.
+        acquired = (
+            self._transcription_lock.acquire(blocking=False)
+            if is_partial
+            else self._transcription_lock.acquire(timeout=FINAL_LOCK_TIMEOUT_SECONDS)
+        )
+        if not acquired:
+            raise VoiceTranscriptionBusyError(
+                "A recording is already being transcribed. Please wait and try again."
+            )
+
+        start_t = time.perf_counter()
         try:
-            start_t = time.perf_counter()
-
-            if not self._transcription_lock.acquire(blocking=False):
-                raise VoiceTranscriptionBusyError(
-                    "A recording is already being transcribed. Please wait and try again."
-                )
-            try:
-                segments, info = model.transcribe(
-                    tmp_path,
-                    beam_size=5,
-                    language=None,
-                    vad_filter=True,
-                    vad_parameters={"min_silence_duration_ms": 400},
-                )
-                full_text_pieces = [text for segment in segments if (text := segment.text.strip())]
-            finally:
-                self._transcription_lock.release()
-
-            transcript = " ".join(full_text_pieces).strip()
-            elapsed = round(time.perf_counter() - start_t, 3)
-
-            logger.info(
-                "audio_transcribed",
-                transcript_length=len(transcript),
-                detected_language=info.language,
-                language_probability=round(info.language_probability, 3),
-                duration=round(info.duration, 2),
-                processing_time=elapsed,
+            # Decode straight from memory: PyAV accepts file-like objects, so no
+            # temporary file round-trip is needed.
+            audio_stream = io.BytesIO(audio_bytes)
+            audio_stream.name = filename or "audio.webm"
+            segments, info = model.transcribe(
+                audio_stream,
+                beam_size=1 if is_partial else max(1, int(self.beam_size)),
+                best_of=1,
+                temperature=0.0 if is_partial else (0.0, 0.2, 0.4),
+                language=language_hint,
+                condition_on_previous_text=False,
+                without_timestamps=True,
+                initial_prompt=self.initial_prompt or None,
+                vad_filter=True,
+                vad_parameters={"min_silence_duration_ms": 300, "speech_pad_ms": 200},
             )
-
-            return VoiceTranscriptionResponse(
-                text=transcript,
-                language=info.language,
-                language_probability=float(info.language_probability),
-                duration=float(info.duration),
-                executed_command=False,
-            )
+            kept_segments = [segment for segment in segments if _keep_segment(segment)]
         finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            self._transcription_lock.release()
+
+        transcript = " ".join(
+            text for segment in kept_segments if (text := str(segment.text).strip())
+        ).strip()
+        if _is_hallucination(transcript, kept_segments):
+            transcript = ""
+
+        elapsed = round(time.perf_counter() - start_t, 3)
+        detected_language = str(getattr(info, "language", None) or language_hint or "en")
+        language_probability = float(getattr(info, "language_probability", 0.0) or 0.0)
+        duration = float(getattr(info, "duration", 0.0) or 0.0)
+
+        logger.info(
+            "audio_transcribed",
+            mode=mode,
+            transcript_length=len(transcript),
+            detected_language=detected_language,
+            language_probability=round(language_probability, 3),
+            duration=round(duration, 2),
+            processing_time=elapsed,
+        )
+
+        return VoiceTranscriptionResponse(
+            text=transcript,
+            language=detected_language,
+            language_probability=language_probability,
+            duration=duration,
+            executed_command=False,
+        )
+
+
+def _empty_response() -> VoiceTranscriptionResponse:
+    return VoiceTranscriptionResponse(
+        text="",
+        language="en",
+        language_probability=0.0,
+        duration=0.0,
+        executed_command=False,
+    )
+
+
+def _normalize_language(language: str | None) -> str | None:
+    """Map a client hint ("en", "en-US", "hi-IN", "auto") to a Whisper language code."""
+    if not language:
+        return None
+    code = language.strip().lower().replace("_", "-").split("-")[0]
+    if not code or code == "auto" or not code.isalpha() or len(code) > 3:
+        return None
+    return code
+
+
+def _keep_segment(segment: Any) -> bool:
+    """Drop segments Whisper itself flags as probable silence/noise."""
+    no_speech_prob = float(getattr(segment, "no_speech_prob", 0.0) or 0.0)
+    avg_logprob = float(getattr(segment, "avg_logprob", 0.0) or 0.0)
+    return not (no_speech_prob > 0.6 and avg_logprob < -1.0)
+
+
+def _canonical(text: str) -> str:
+    return re.sub(r"[^a-z0-9 ]+", "", text.lower()).strip()
+
+
+def _is_hallucination(transcript: str, segments: list[Any]) -> bool:
+    """Detect the stock phrases Whisper emits for near-silent audio."""
+    canonical = _canonical(transcript)
+    if not canonical:
+        return True
+    if canonical in ALWAYS_HALLUCINATED or any(
+        canonical.startswith(prefix) for prefix in HALLUCINATION_PREFIXES
+    ):
+        return True
+    if canonical in SOMETIMES_HALLUCINATED:
+        # "Thank you" can be a real utterance, so only drop it when Whisper
+        # itself was unsure that any speech was present.
+        worst_no_speech = max(
+            (float(getattr(segment, "no_speech_prob", 0.0) or 0.0) for segment in segments),
+            default=0.0,
+        )
+        worst_logprob = min(
+            (float(getattr(segment, "avg_logprob", 0.0) or 0.0) for segment in segments),
+            default=0.0,
+        )
+        return worst_no_speech > 0.2 or worst_logprob < -0.7
+    return False

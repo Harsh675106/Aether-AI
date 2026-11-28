@@ -167,3 +167,62 @@ async def test_chat_orchestrator_routes_youtube_before_generic_planner() -> None
 
     assert "".join(chunks) == "Opening YouTube in the Aether Floating Browser."
     assert not planner.called
+
+
+def test_play_query_on_youtube_maps_to_search_and_play() -> None:
+    router, _ = build_router()
+
+    play = router._parse("Play Arijit Singh songs on YouTube")
+    song = router._parse("play kesariya song")
+    resume = router._parse("Play YouTube")
+    resume_video = router._parse("play the video")
+    speed = router._parse_contextual("Play at 1.5 speed")
+
+    assert play is not None and play.action == "search_play"
+    assert play.query == "arijit singh songs"
+    assert song is not None and song.action == "search_play" and song.query == "kesariya song"
+    assert resume is not None and resume.action == "play"
+    assert resume_video is not None and resume_video.action == "play"
+    assert speed is not None and speed.action == "resume_speed"
+
+
+@pytest.mark.asyncio
+async def test_search_and_play_opens_first_result() -> None:
+    router, browser = build_router()
+
+    response = await router.execute("play python tutorial on youtube", "chat-play")
+
+    assert response == "▶️ Playing Python Course."
+    assert browser.navigations[0].startswith(
+        "https://www.youtube.com/results?search_query=python+tutorial"
+    )
+    assert browser.navigations[-1] == "https://www.youtube.com/watch?v=python"
+
+
+@pytest.mark.asyncio
+async def test_youtube_search_falls_back_to_native_open_when_browser_offline() -> None:
+    class OfflineBrowser(EmbeddedBrowser):
+        async def navigate(self, url: str) -> str:
+            raise RuntimeError(
+                "Aether Floating Browser is unavailable; external browser launch is disabled."
+            )
+
+    router = YouTubeCommandRouter(YouTubeManager(OfflineBrowser()))
+
+    response = await router.execute("search lofi beats on youtube")
+
+    assert response is not None and "floating browser" in response
+    assert router.pop_browser_url() == "https://www.youtube.com/results?search_query=lofi+beats"
+    assert router.pop_browser_url() is None
+
+
+def test_generic_searches_are_not_hijacked_by_youtube() -> None:
+    router, _ = build_router()
+
+    assert router._parse("search headphones on amazon") is None
+    assert router._parse("find the best laptop under 50000") is None
+    assert router._parse("play despacito song on spotify") is None
+    tutorial = router._parse("search python tutorial videos")
+    assert tutorial is not None and tutorial.action == "search"
+    on_youtube = router._parse("search lofi beats on youtube")
+    assert on_youtube is not None and on_youtube.query == "lofi beats"

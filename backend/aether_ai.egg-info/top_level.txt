@@ -1,2 +1,6 @@
+alembic
 app
+build
 data
+dist
+scripts

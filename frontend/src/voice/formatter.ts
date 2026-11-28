@@ -88,3 +88,38 @@ export function formatMarkdownForSpeech(markdown: string): string {
 
   return text;
 }
+
+const SPOKEN_SUMMARY_SUFFIX = "I've put the full answer in the chat.";
+
+/**
+ * Prepares an assistant reply for voice playback: drops the citation list and
+ * inline [n] markers, converts markdown to speech-friendly text, and keeps long
+ * answers to the first few sentences so the voice loop returns to listening
+ * quickly (the full answer stays in the chat).
+ */
+export function prepareSpeechText(markdown: string, maxChars = 650): string {
+  if (!markdown) {
+    return "";
+  }
+
+  const withoutSources = markdown
+    .replace(/\n#{1,6}\s*(?:sources|references|citations)\b[\s\S]*$/i, "")
+    .replace(/\[(\d{1,2})\](?!\()/g, "");
+  const spoken = formatMarkdownForSpeech(withoutSources);
+  if (spoken.length <= maxChars) {
+    return spoken;
+  }
+
+  const sentences = spoken.match(/[^.!?।]+[.!?।]+/g) ?? [];
+  let summary = "";
+  for (const sentence of sentences) {
+    if ((summary + sentence).length > maxChars) {
+      break;
+    }
+    summary += sentence;
+  }
+  if (!summary.trim()) {
+    summary = `${spoken.slice(0, maxChars).replace(/\s+\S*$/, "")}.`;
+  }
+  return `${summary.trim()} ${SPOKEN_SUMMARY_SUFFIX}`;
+}

@@ -10,7 +10,7 @@ from app.api.v1.router import api_router
 from app.core.container import ApplicationContainer
 from app.core.logging import configure_logging, get_logger
 from app.core.settings import get_settings
-from app.database.session import init_db
+from app.database.session import prepare_database
 from app.middleware.exception_handler import register_exception_handlers
 from app.middleware.request_id import RequestIdMiddleware
 
@@ -24,8 +24,14 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     container = ApplicationContainer(settings=settings)
     app.state.container = container
 
-    # Initialize database tables
-    await init_db(container.database_engine())
+    # Bring the database schema up to date (Alembic on PostgreSQL).
+    await prepare_database(settings, container.database_engine())
+
+    # Pre-compute the bcrypt hash used to time failed sign-ins evenly, so the
+    # first sign-in attempt is not slower than the rest.
+    from app.auth.passwords import dummy_hash
+
+    app.state.auth_warmup_task = asyncio.create_task(asyncio.to_thread(dummy_hash))
 
     voice_service = container.voice_service()
     app.state.voice_model_task = asyncio.create_task(_load_voice_model(voice_service))
@@ -36,6 +42,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     voice_service.shutdown()
     if hasattr(container, "_browser_service"):
         await container.browser_service().close()
+    await container.dispose()
     logger.info("application_shutdown")
 
 

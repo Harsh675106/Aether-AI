@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.chat.intent import IntentCategory, IntentClassification
 
@@ -16,6 +16,19 @@ class RoutingDecision:
     use_planner: bool
     confidence: int
     reason: str
+
+    @property
+    def mode(self) -> str:
+        """Coarse route label shared with the frontend: web|local|browser|image|direct."""
+        if self.use_planner or self.use_tools:
+            return "browser"
+        if self.use_image_search:
+            return "image"
+        if self.use_search:
+            return "web"
+        if not self.use_ollama:
+            return "direct"
+        return "local"
 
 
 class RoutingEngine:
@@ -72,7 +85,6 @@ class RoutingEngine:
                 reason="Browser actions require planning and execution of browser tools.",
             )
 
-
         if intent.requires_search:
             return RoutingDecision(
                 intent=intent,
@@ -109,4 +121,14 @@ class RoutingEngine:
             use_planner=False,
             confidence=max(intent.confidence, 85),
             reason="Local model is sufficient for answering the request.",
+        )
+
+    def with_search(self, decision: RoutingDecision, reason: str) -> RoutingDecision:
+        """Upgrade a local decision to a web-grounded one (used by the LLM tie-breaker)."""
+        return replace(
+            decision,
+            use_search=True,
+            use_ollama=True,
+            confidence=max(decision.confidence, self.SEARCH_CONFIDENCE_THRESHOLD),
+            reason=reason,
         )

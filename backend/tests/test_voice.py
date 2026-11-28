@@ -3,6 +3,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from conftest import sign_in_as_test_user
 from app.voice.commands import VoiceCommandExecutor
 from app.voice.service import VoiceService
 
@@ -101,7 +102,10 @@ def test_voice_service_transcribes_with_auto_language_and_vad():
     assert response.executed_command is False
     assert calls[0][1]["language"] is None
     assert calls[0][1]["vad_filter"] is True
-    assert not Path(calls[0][0]).exists()
+    assert calls[0][1]["condition_on_previous_text"] is False
+    # Audio is decoded from memory; no temporary file is written.
+    assert hasattr(calls[0][0], "read")
+    assert calls[0][0].getvalue() == b"x" * 200
 
 
 @pytest.mark.asyncio
@@ -135,6 +139,7 @@ async def test_voice_api_endpoints(monkeypatch):
 
     monkeypatch.setattr(VoiceService, "_instance", None)
     app = create_app()
+    sign_in_as_test_user(app)
     transport = httpx.ASGITransport(app=app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
         # Test health
@@ -164,3 +169,108 @@ async def test_voice_api_endpoints(monkeypatch):
         files = {"file": ("audio.webm", b"x" * 200, "audio/webm")}
         resp = await client.post("/api/v1/voice/transcribe", files=files)
         assert resp.status_code == 503
+
+
+def _fake_model(segments, language="en"):
+    calls = []
+
+    class FakeModel:
+        def transcribe(self, audio, **kwargs):
+            calls.append(kwargs)
+            return iter(segments), SimpleNamespace(
+                language=language, language_probability=0.9, duration=1.0
+            )
+
+    return FakeModel(), calls
+
+
+def test_voice_service_filters_silence_hallucinations():
+    model, _ = _fake_model(
+        [SimpleNamespace(text=" Thanks for watching! ", no_speech_prob=0.1, avg_logprob=-0.3)]
+    )
+    svc = VoiceService()
+    svc._model = model
+
+    assert svc._transcribe_sync(b"x" * 200, "speech.webm").text == ""
+
+
+def test_voice_service_keeps_real_thank_you_but_drops_noise_segments():
+    confident, _ = _fake_model(
+        [SimpleNamespace(text="Thank you.", no_speech_prob=0.01, avg_logprob=-0.2)]
+    )
+    unsure, _ = _fake_model(
+        [SimpleNamespace(text="Thank you.", no_speech_prob=0.5, avg_logprob=-0.9)]
+    )
+    noisy, _ = _fake_model(
+        [
+            SimpleNamespace(text="open youtube", no_speech_prob=0.05, avg_logprob=-0.2),
+            SimpleNamespace(text="blah", no_speech_prob=0.9, avg_logprob=-1.4),
+        ]
+    )
+    svc = VoiceService()
+
+    svc._model = confident
+    assert svc._transcribe_sync(b"x" * 200, "a.webm").text == "Thank you."
+    svc._model = unsure
+    assert svc._transcribe_sync(b"x" * 200, "a.webm").text == ""
+    svc._model = noisy
+    assert svc._transcribe_sync(b"x" * 200, "a.webm").text == "open youtube"
+
+
+def test_voice_service_partial_mode_is_greedy_and_uses_language_hint():
+    model, calls = _fake_model([SimpleNamespace(text="namaste")], language="hi")
+    svc = VoiceService()
+    svc._model = model
+
+    svc._transcribe_sync(b"x" * 200, "a.webm", language="hi-IN", mode="partial")
+    svc._transcribe_sync(b"x" * 200, "a.webm", language="auto", mode="final")
+
+    assert calls[0]["beam_size"] == 1
+    assert calls[0]["language"] == "hi"
+    assert calls[1]["beam_size"] == svc.beam_size
+    assert calls[1]["language"] is None
+
+
+def test_voice_service_partial_mode_rejects_when_busy():
+    from app.voice.service import VoiceTranscriptionBusyError
+
+    model, _ = _fake_model([SimpleNamespace(text="hello")])
+    svc = VoiceService()
+    svc._model = model
+    svc._transcription_lock.acquire()
+    try:
+        with pytest.raises(VoiceTranscriptionBusyError):
+            svc._transcribe_sync(b"x" * 200, "a.webm", mode="partial")
+    finally:
+        svc._transcription_lock.release()
+
+
+@pytest.mark.asyncio
+async def test_voice_transcribe_endpoint_accepts_language_and_mode(monkeypatch):
+    import httpx
+    from app.main import create_app
+    from app.voice.schemas import VoiceTranscriptionResponse
+
+    received = {}
+
+    async def fake_transcribe(
+        self, audio_bytes, filename="audio.webm", *, language=None, mode="final"
+    ):
+        received.update(language=language, mode=mode, size=len(audio_bytes))
+        return VoiceTranscriptionResponse(text="open youtube", language="en")
+
+    monkeypatch.setattr(VoiceService, "_instance", None)
+    monkeypatch.setattr(VoiceService, "transcribe_audio_bytes", fake_transcribe)
+    app = create_app()
+    sign_in_as_test_user(app)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/voice/transcribe",
+            files={"file": ("audio.webm", b"x" * 300, "audio/webm")},
+            data={"language": "en", "mode": "partial"},
+        )
+
+    assert resp.status_code == 200
+    assert resp.json()["text"] == "open youtube"
+    assert received == {"language": "en", "mode": "partial", "size": 300}

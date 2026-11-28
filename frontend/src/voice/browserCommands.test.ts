@@ -65,3 +65,114 @@ describe("Browser Commands Voice & Text Parser", () => {
     expect(parseBrowserVoiceCommand("center browser")?.snapPosition).toBe("center");
   });
 });
+
+describe("Extended browser automation commands", () => {
+  it("searches specific sites", () => {
+    expect(parseBrowserVoiceCommand("search lofi beats on youtube")?.url).toBe(
+      "https://www.youtube.com/results?search_query=lofi%20beats"
+    );
+    expect(parseBrowserVoiceCommand("find wireless earbuds on amazon")?.url).toContain("amazon.in/s?k=wireless%20earbuds");
+    expect(parseBrowserVoiceCommand("open youtube and search for react tutorial")?.url).toBe(
+      "https://www.youtube.com/results?search_query=react%20tutorial"
+    );
+    expect(parseBrowserVoiceCommand("Hey Aether, can you search python on github please")?.url).toContain(
+      "github.com/search?q=python"
+    );
+  });
+
+  it("plays a song on YouTube by opening the first result", () => {
+    const cmd = parseBrowserVoiceCommand("play believer on youtube");
+    expect(cmd?.action).toBe("open");
+    expect(cmd?.url).toBe("https://www.youtube.com/results?search_query=believer");
+    expect(cmd?.followUp).toEqual({ kind: "open-result", index: 1 });
+    expect(parseBrowserVoiceCommand("play shape of you song")?.followUp?.kind).toBe("open-result");
+  });
+
+  it("maps in-page and media commands", () => {
+    expect(parseBrowserVoiceCommand("scroll down")?.pageAction).toEqual({ kind: "scroll", direction: "down" });
+    expect(parseBrowserVoiceCommand("go to the top of the page")?.pageAction).toEqual({ kind: "scroll", direction: "top" });
+    expect(parseBrowserVoiceCommand("open the second result")?.pageAction).toEqual({ kind: "open-result", index: 2 });
+    expect(parseBrowserVoiceCommand("play the first video")?.pageAction).toEqual({ kind: "open-result", index: 1 });
+    expect(parseBrowserVoiceCommand("pause")?.pageAction).toEqual({ kind: "media", op: "pause", value: undefined });
+    expect(parseBrowserVoiceCommand("pause the video")?.requiresOpenBrowser).toBe(true);
+    expect(parseBrowserVoiceCommand("skip 30 seconds")?.pageAction).toEqual({ kind: "media", op: "forward", value: 30 });
+    expect(parseBrowserVoiceCommand("go back 10 seconds")?.pageAction).toEqual({ kind: "media", op: "rewind", value: 10 });
+    expect(parseBrowserVoiceCommand("set speed to 1.5x")?.pageAction).toEqual({ kind: "media", op: "speed", value: 1.5 });
+    expect(parseBrowserVoiceCommand("click sign in")?.pageAction).toEqual({ kind: "click-text", text: "sign in" });
+    expect(parseBrowserVoiceCommand("type hello world and search")?.pageAction).toEqual({
+      kind: "fill",
+      text: "hello world",
+      submit: true,
+    });
+    expect(parseBrowserVoiceCommand("zoom in")?.action).toBe("zoom");
+  });
+
+  it("handles tabs", () => {
+    expect(parseBrowserVoiceCommand("open a new tab")?.action).toBe("new-tab");
+    expect(parseBrowserVoiceCommand("open github in a new tab")?.url).toBe("https://github.com");
+    expect(parseBrowserVoiceCommand("close this tab")?.action).toBe("close-tab");
+    expect(parseBrowserVoiceCommand("next tab")?.tabTarget).toBe("next");
+    expect(parseBrowserVoiceCommand("switch to tab 2")?.tabTarget).toBe(2);
+  });
+
+  it("closes tabs like a desktop browser", () => {
+    const action = (phrase: string) => parseBrowserVoiceCommand(phrase)?.action;
+    for (const phrase of [
+      "close all tabs",
+      "close all the tabs",
+      "close all open tabs",
+      "please close all of my tabs",
+      "close every tab",
+      "close the tabs",
+      "close all tabs in the browser",
+      "get rid of all tabs",
+    ]) {
+      expect(action(phrase), phrase).toBe("close-all-tabs");
+    }
+    for (const phrase of ["close other tabs", "close all other tabs", "close every other tab", "close the other tabs"]) {
+      expect(action(phrase), phrase).toBe("close-other-tabs");
+    }
+    for (const phrase of ["close tab", "close this tab", "close the current tab", "close the browser tab", "close my tab"]) {
+      const command = parseBrowserVoiceCommand(phrase);
+      expect(command?.action, phrase).toBe("close-tab");
+      expect(command?.tabTarget, phrase).toBeUndefined();
+      expect(command?.tabQuery, phrase).toBeUndefined();
+    }
+    expect(parseBrowserVoiceCommand("close tab 2")?.tabTarget).toBe(2);
+    expect(parseBrowserVoiceCommand("close tab number three")?.tabTarget).toBe(3);
+    expect(parseBrowserVoiceCommand("close the second tab")?.tabTarget).toBe(2);
+    expect(parseBrowserVoiceCommand("close the last tab")?.tabTarget).toBe(-1);
+    expect(parseBrowserVoiceCommand("close the next tab")?.tabTarget).toBe("next");
+    expect(parseBrowserVoiceCommand("close the youtube tab")?.tabQuery).toBe("youtube");
+    expect(parseBrowserVoiceCommand("close the stack overflow tab")?.tabQuery).toBe("stack overflow");
+    // Tab commands work even when the browser is closed (the executor answers).
+    expect(parseBrowserVoiceCommand("close all tabs")?.requiresOpenBrowser).toBeFalsy();
+    // Closing the browser itself is still its own command.
+    expect(action("close the browser")).toBe("close");
+  });
+
+  it("recognises questions about the current page", () => {
+    expect(parseBrowserVoiceCommand("summarize this page")?.action).toBe("page-question");
+    expect(parseBrowserVoiceCommand("what is this video about")?.action).toBe("page-question");
+    expect(parseBrowserVoiceCommand("explain this article")?.action).toBe("page-question");
+  });
+
+  it("leaves chat requests, desktop apps, and Aether panels alone", () => {
+    expect(parseBrowserVoiceCommand("write a poem about the sea")).toBeNull();
+    expect(parseBrowserVoiceCommand("continue")).toBeNull();
+    expect(parseBrowserVoiceCommand("open calculator")).toBeNull();
+    expect(parseBrowserVoiceCommand("open my downloads folder")).toBeNull();
+    expect(parseBrowserVoiceCommand("start a timer")).toBeNull();
+    expect(parseBrowserVoiceCommand("go to sleep")).toBeNull();
+    expect(parseBrowserVoiceCommand("what is github")).toBeNull();
+    expect(parseBrowserVoiceCommand("explain recursion")).toBeNull();
+    expect(parseBrowserVoiceCommand("open a new chat")).toBeNull();
+  });
+
+  it("opens well-known apps and brand names", () => {
+    expect(parseBrowserVoiceCommand("open gmail")?.url).toBe("https://mail.google.com");
+    expect(parseBrowserVoiceCommand("launch whatsapp")?.url).toBe("https://web.whatsapp.com");
+    expect(parseBrowserVoiceCommand("take me to github.com")?.url).toBe("https://github.com");
+    expect(parseBrowserVoiceCommand("open hackerrank")?.url).toContain("duckduckgo.com/?q=%5Chackerrank");
+  });
+});

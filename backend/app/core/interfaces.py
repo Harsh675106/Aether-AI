@@ -29,11 +29,25 @@ class Planner(ABC):
 class MemoryManager(ABC):
     @abstractmethod
     async def record_event(self, event: Mapping[str, Any]) -> None:
-        """Store a future memory event."""
+        """Store a memory (``content``, ``user_id``, ``conversation_id``, ...)."""
 
     @abstractmethod
-    async def search_semantic(self, query: str, *, limit: int = 3) -> Sequence[Mapping[str, Any]]:
-        """Return semantically similar memories for a query."""
+    async def search_semantic(
+        self, query: str, *, limit: int = 3, user_id: str | None = None
+    ) -> Sequence[Mapping[str, Any]]:
+        """Return semantically similar memories for a query (only ``user_id``'s when given)."""
+
+    async def list_memories(
+        self, *, limit: int = 100, user_id: str | None = None
+    ) -> Sequence[Mapping[str, Any]]:
+        """Return stored memories, newest first (``id``, ``content``, ``fact_key``...)."""
+        _ = limit, user_id
+        return []
+
+    async def delete_memories(self, ids: Sequence[str], *, user_id: str | None = None) -> int:
+        """Delete memories by id (only ``user_id``'s when given); return how many existed."""
+        _ = ids, user_id
+        return 0
 
 
 class ToolManager(ABC):

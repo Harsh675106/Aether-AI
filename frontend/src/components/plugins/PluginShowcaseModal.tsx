@@ -1,5 +1,5 @@
 import { useEffect } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion } from "framer-motion";
 import {
   Atom,
   AudioLines,
@@ -14,6 +14,8 @@ import {
   Server,
   X,
 } from "lucide-react";
+import { DockSheet } from "@/components/dock/DockSheet";
+import { sheetItemVariants, sheetListVariants } from "@/components/dock/sheetMotion";
 
 const stackItems = [
   {
@@ -133,26 +135,7 @@ export function PluginShowcaseModal({ isOpen, onClose }: PluginShowcaseModalProp
   }, [isOpen, onClose]);
 
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          onClick={onClose}
-          className="fixed inset-0 z-[80] flex items-center justify-center bg-slate-950/65 p-3 backdrop-blur-md sm:p-6"
-        >
-          <motion.section
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="plugin-showcase-title"
-            initial={{ opacity: 0, y: 22, scale: 0.97 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 16, scale: 0.98 }}
-            transition={{ duration: 0.24, ease: "easeOut" }}
-            onClick={(event) => event.stopPropagation()}
-            className="relative flex max-h-[92vh] w-full max-w-6xl flex-col overflow-hidden rounded-[2rem] border border-cyan-200/20 bg-[rgba(5,13,28,0.96)] shadow-[0_35px_120px_rgba(2,132,199,0.2)]"
-          >
+    <DockSheet open={isOpen} onClose={onClose} accent="fuchsia" size="xl" labelledBy="plugin-showcase-title" zIndex={80}>
             <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_left,_rgba(34,211,238,0.13),transparent_35%),radial-gradient(circle_at_bottom_right,_rgba(99,102,241,0.12),transparent_32%)]" />
             <header className="relative flex items-start justify-between gap-5 border-b border-white/10 px-5 py-5 sm:px-8 sm:py-7">
               <div>
@@ -190,14 +173,14 @@ export function PluginShowcaseModal({ isOpen, onClose }: PluginShowcaseModalProp
                 </span>
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+              <motion.div variants={sheetListVariants} initial="hidden" animate="show" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3" style={{ perspective: 1200 }}>
                 {stackItems.map(({ name, category, description, mark, color, accent, Icon }, index) => (
                   <motion.article
                     key={name}
-                    initial={{ opacity: 0, y: 10 }}
-                    animate={{ opacity: 1, y: 0 }}
-                    transition={{ delay: Math.min(index * 0.035, 0.28), duration: 0.25 }}
-                    className="group relative overflow-hidden rounded-2xl border border-white/[0.09] bg-white/[0.035] p-4 transition duration-300 hover:-translate-y-0.5 hover:border-cyan-200/25 hover:bg-white/[0.065] hover:shadow-[0_14px_38px_rgba(8,145,178,0.1)] sm:p-5"
+                    variants={sheetItemVariants}
+                    whileHover={{ y: -6, rotateX: 6, rotateY: index % 2 ? -6 : 6, scale: 1.02 }}
+                    transition={{ type: "spring", stiffness: 300, damping: 20 }}
+                    className="dock-card group p-4 sm:p-5"
                   >
                     <div className={`pointer-events-none absolute -right-10 -top-12 h-32 w-32 rounded-full bg-gradient-to-br ${color} opacity-50 blur-2xl transition duration-500 group-hover:opacity-90`} />
                     <div className="relative flex items-start gap-3.5">
@@ -220,14 +203,11 @@ export function PluginShowcaseModal({ isOpen, onClose }: PluginShowcaseModalProp
                     </div>
                   </motion.article>
                 ))}
-              </div>
+              </motion.div>
             </div>
             <footer className="relative border-t border-white/[0.08] px-5 py-3.5 text-center text-[10px] uppercase tracking-[0.2em] text-white/30 sm:px-8">
               Built to work together · Aether AI
             </footer>
-          </motion.section>
-        </motion.div>
-      )}
-    </AnimatePresence>
+    </DockSheet>
   );
 }

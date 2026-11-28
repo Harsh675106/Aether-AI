@@ -1,15 +1,25 @@
 import { findBestVoiceForLanguage, type LanguageConfig } from "./languages";
+import { microphoneHub, VoiceActivityDetector } from "./microphone";
 import { AvatarController } from "@/components/avatar";
+
+export { RegexWakeWordDetector } from "./wakeWord";
 
 const API_URL = import.meta.env.VITE_AETHER_API_URL ?? "http://localhost:8001/api/v1";
 const HEALTH_RETRY_DELAYS_MS = [0, 400, 1000, 2000];
 const MODEL_LOAD_TIMEOUT_MS = 60_000;
-const LIVE_TRANSCRIPTION_INTERVAL_MS = 2_000;
+/** Once the backend reports "ready", skip the health round-trip for this long. */
+const HEALTH_CACHE_MS = 120_000;
+/** Without Web Audio (no VAD) a recording is finalised automatically after this long. */
+const FALLBACK_MAX_RECORDING_MS = 12_000;
+const MIN_AUDIO_BYTES = 100;
 
 export type SpeechRecognitionSessionOptions = {
   onStart?: () => void;
   onEnd?: () => void;
   onAudioStart?: () => void;
+  /** Sustained speech was detected (VAD). */
+  onSpeechStart?: () => void;
+  /** Recording finished; audio is being transcribed. */
   onUnderstanding?: () => void;
   onResult: (
     transcript: string,
@@ -29,6 +39,8 @@ export type SpeechRecognitionSession = {
 export interface SpeechToTextProvider {
   isSupported(): boolean;
   createSession(options: SpeechRecognitionSessionOptions): SpeechRecognitionSession | null;
+  /** Release any persistent microphone stream held between utterances. */
+  releaseMicrophone?(): void;
 }
 
 export type TextToSpeechOptions = {
@@ -61,80 +73,6 @@ type VoiceCommandResponse = {
   action_type: string | null;
 };
 
-export class RegexWakeWordDetector {
-  private escapePattern(text: string): string {
-    return text.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&");
-  }
-
-  private normalized(text: string): string {
-    return text
-      .toLowerCase()
-      .replace(/[^a-z0-9\s]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-
-  private variants(wakeWord: string): string[] {
-    const rawLower = wakeWord.toLowerCase().trim();
-    const normalized = this.normalized(wakeWord);
-    const collapsed = normalized.replace(/\s+/g, "");
-    const variants = new Set<string>([rawLower, normalized, collapsed]);
-
-    if (collapsed.startsWith("ae") && collapsed.length > 1) {
-      variants.add(collapsed.slice(1));
-    }
-
-    if (collapsed.startsWith("a") && collapsed.length > 1) {
-      variants.add(collapsed.slice(1));
-    }
-
-    for (const variant of [
-      "ether",
-      "either",
-      "ither",
-      "aither",
-      "ayther",
-      "eyther",
-      "hey aether",
-      "hey ether",
-      "ok aether",
-      "hi aether",
-      "hello aether",
-    ]) {
-      variants.add(variant);
-    }
-
-    return [...variants].filter(Boolean).sort((a, b) => b.length - a.length);
-  }
-
-  matches(transcript: string, wakeWord: string): boolean {
-    const rawTranscript = transcript.toLowerCase();
-    return this.variants(wakeWord).some((variant) => {
-      const escaped = this.escapePattern(variant);
-      const pattern = new RegExp(
-        `(?:^|[\\s,.:;!?\\(\\)\\[\\]])${escaped}(?:$|[\\s,.:;!?\\(\\)\\[\\]])`,
-        "i"
-      );
-      return pattern.test(rawTranscript);
-    });
-  }
-
-  strip(transcript: string, wakeWord: string): string {
-    let cleaned = transcript;
-
-    for (const variant of this.variants(wakeWord)) {
-      const escaped = this.escapePattern(variant);
-      const pattern = new RegExp(
-        `(?:^|[\\s,.:;!?\\(\\)\\[\\]])${escaped}(?:$|[\\s,.:;!?\\(\\)\\[\\]])`,
-        "ig"
-      );
-      cleaned = cleaned.replace(pattern, " ");
-    }
-
-    return cleaned.replace(/\s+/g, " ").trim().replace(/^[,.:;!?]+|[,.:;!?]+$/g, "");
-  }
-}
-
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
@@ -149,19 +87,24 @@ async function fetchWithTimeout(
   }
 }
 
+let voiceBackendReadyUntil = 0;
+
 async function waitForVoiceBackend(): Promise<void> {
+  if (Date.now() < voiceBackendReadyUntil) {
+    return;
+  }
+
   let lastError = "Aether voice backend is unavailable.";
   let modelIsLoading = false;
   const checkHealth = async () => {
-    const response = await fetchWithTimeout(
-      `${API_URL}/voice/health`,
-      { method: "GET" },
-      3000
-    );
+    const response = await fetchWithTimeout(`${API_URL}/voice/health`, { method: "GET" }, 3000);
     if (!response.ok) {
       throw new Error(`Voice backend health check failed (${response.status}).`);
     }
     return (await response.json()) as VoiceHealthResponse;
+  };
+  const markReady = () => {
+    voiceBackendReadyUntil = Date.now() + HEALTH_CACHE_MS;
   };
 
   for (const delay of HEALTH_RETRY_DELAYS_MS) {
@@ -171,6 +114,7 @@ async function waitForVoiceBackend(): Promise<void> {
     try {
       const health = await checkHealth();
       if (health.status === "ready") {
+        markReady();
         return;
       }
       if (health.status === "error") {
@@ -187,7 +131,9 @@ async function waitForVoiceBackend(): Promise<void> {
 
   if (!modelIsLoading) {
     throw new Error(
-      "Cannot connect to Aether's voice backend. Check that FastAPI is running."
+      lastError.includes("could not be loaded")
+        ? lastError
+        : "Cannot connect to Aether's voice backend. Check that FastAPI is running."
     );
   }
 
@@ -197,6 +143,7 @@ async function waitForVoiceBackend(): Promise<void> {
     try {
       const health = await checkHealth();
       if (health.status === "ready") {
+        markReady();
         return;
       }
       if (health.status === "error") {
@@ -234,6 +181,58 @@ function microphoneError(error: unknown): { message: string; code: string } {
   };
 }
 
+function pickRecorderMimeType(): string | undefined {
+  if (typeof MediaRecorder === "undefined" || typeof MediaRecorder.isTypeSupported !== "function") {
+    return undefined;
+  }
+  return ["audio/webm;codecs=opus", "audio/webm", "audio/ogg;codecs=opus"].find((type) =>
+    MediaRecorder.isTypeSupported(type)
+  );
+}
+
+function fileExtensionFor(mimeType: string): string {
+  if (mimeType.includes("ogg")) return "ogg";
+  if (mimeType.includes("mp4")) return "mp4";
+  if (mimeType.includes("wav")) return "wav";
+  return "webm";
+}
+
+/** Optional language hint for Whisper (e.g. "en", "hi"); empty = auto-detect. */
+let transcriptionLanguageHint = "";
+
+export function setTranscriptionLanguageHint(language: string | null | undefined): void {
+  transcriptionLanguageHint = (language ?? "").trim().toLowerCase();
+}
+
+async function transcribeAudio(audio: Blob, mimeType: string): Promise<TranscriptionResponse> {
+  const formData = new FormData();
+  formData.append("file", audio, `recording.${fileExtensionFor(mimeType)}`);
+  formData.append("mode", "final");
+  if (transcriptionLanguageHint) {
+    formData.append("language", transcriptionLanguageHint);
+  }
+  const response = await fetchWithTimeout(
+    `${API_URL}/voice/transcribe`,
+    { method: "POST", body: formData },
+    60_000
+  );
+  if (!response.ok) {
+    const detail = await response.json().catch(() => null);
+    const error = new Error(
+      detail?.detail || `Local speech transcription failed (${response.status}).`
+    ) as Error & { status?: number };
+    error.status = response.status;
+    throw error;
+  }
+  return (await response.json()) as TranscriptionResponse;
+}
+
+/**
+ * Records with MediaRecorder on a shared, persistent microphone stream and
+ * finalises automatically when the VAD hears the user stop talking. Audio is
+ * transcribed once per utterance by local Faster-Whisper (no more re-uploading
+ * the whole growing buffer every two seconds).
+ */
 class LocalWhisperSpeechRecognitionProvider implements SpeechToTextProvider {
   private sessionActive = false;
   private transcriptionActive = false;
@@ -244,6 +243,11 @@ class LocalWhisperSpeechRecognitionProvider implements SpeechToTextProvider {
       Boolean(navigator.mediaDevices?.getUserMedia) &&
       typeof MediaRecorder !== "undefined"
     );
+  }
+
+  /** Releases the persistent microphone (call when voice mode stops). */
+  releaseMicrophone(): void {
+    microphoneHub.release();
   }
 
   createSession(options: SpeechRecognitionSessionOptions): SpeechRecognitionSession | null {
@@ -257,91 +261,140 @@ class LocalWhisperSpeechRecognitionProvider implements SpeechToTextProvider {
     let chunks: BlobPart[] = [];
     let disposed = false;
     let finalizing = false;
-    let partialTranscriptionTimer: number | null = null;
-    let partialTranscription: Promise<void> | null = null;
+    let ended = false;
+    let fallbackTimer: number | null = null;
+    let vad: VoiceActivityDetector | null = null;
 
-    const releaseStream = () => {
-      stream?.getTracks().forEach((track) => track.stop());
-      stream = null;
-    };
-    const clearPartialTranscriptionTimer = () => {
-      if (partialTranscriptionTimer !== null) {
-        window.clearInterval(partialTranscriptionTimer);
-        partialTranscriptionTimer = null;
-      }
-    };
     const releaseSession = () => {
       this.sessionActive = false;
+    };
+    const clearFallbackTimer = () => {
+      if (fallbackTimer !== null) {
+        window.clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+    };
+    const stopVad = () => {
+      vad?.stop();
+      vad = null;
+      microphoneHub.publishLevel(0);
+    };
+    const emitEnd = () => {
+      if (!ended) {
+        ended = true;
+        options.onEnd?.();
+      }
     };
 
     const reportError = (error: unknown) => {
       const message = error instanceof Error ? error.message : "Voice recording failed.";
+      const status = (error as { status?: number } | null)?.status;
       const code =
         error instanceof DOMException && error.name === "NotAllowedError"
           ? "not-allowed"
-          : "backend";
+          : status === 429
+            ? "busy"
+            : "backend";
       options.onError(message, code);
-    };
-
-    const transcribeAudio = async (
-      audio: Blob,
-      mimeType: string
-    ): Promise<TranscriptionResponse> => {
-      const formData = new FormData();
-      const extension = mimeType.includes("ogg")
-        ? "ogg"
-        : mimeType.includes("mp4")
-          ? "mp4"
-          : mimeType.includes("wav")
-            ? "wav"
-            : "webm";
-      formData.append("file", audio, `recording.${extension}`);
-      const response = await fetchWithTimeout(
-        `${API_URL}/voice/transcribe`,
-        { method: "POST", body: formData },
-        180_000
-      );
-      if (!response.ok) {
-        const detail = await response.json().catch(() => null);
-        throw new Error(
-          detail?.detail || `Local speech transcription failed (${response.status}).`
-        );
-      }
-      return (await response.json()) as TranscriptionResponse;
     };
 
     const transcribe = async () => {
       if (disposed || this.transcriptionActive) {
-        releaseStream();
         return;
       }
       this.transcriptionActive = true;
       releaseSession();
-      releaseStream();
 
       try {
-        clearPartialTranscriptionTimer();
-        await partialTranscription;
         const mimeType = recorder?.mimeType || "audio/webm";
         const audio = new Blob(chunks, { type: mimeType });
         chunks = [];
-        if (audio.size < 100) {
-          options.onError("No speech was recorded. Try speaking closer to your microphone.", "no-speech");
+        if (audio.size < MIN_AUDIO_BYTES) {
+          options.onError(
+            "No speech was recorded. Try speaking closer to your microphone.",
+            "no-speech"
+          );
           return;
         }
 
         options.onUnderstanding?.();
         const result = await transcribeAudio(audio, mimeType);
-        options.onEnd?.();
-        if (!result.text.trim()) {
+        if (disposed) {
+          return;
+        }
+        const text = result.text.trim();
+        if (!text) {
           options.onError("No speech was recognized. Try again and speak clearly.", "no-speech");
           return;
         }
-        options.onResult(result.text.trim(), true, { language: result.language });
+        options.onResult(text, true, { language: result.language });
       } catch (error) {
-        reportError(error);
+        if (!disposed) {
+          reportError(error);
+        }
       } finally {
         this.transcriptionActive = false;
+        emitEnd();
+      }
+    };
+
+    const startRecorder = (activeStream: MediaStream) => {
+      const mimeType = pickRecorderMimeType();
+      const nextRecorder = mimeType
+        ? new MediaRecorder(activeStream, { mimeType, audioBitsPerSecond: 48_000 })
+        : new MediaRecorder(activeStream);
+      chunks = [];
+      nextRecorder.ondataavailable = (event) => {
+        if (event.data.size) {
+          chunks.push(event.data);
+        }
+      };
+      nextRecorder.onerror = (event) => {
+        stopVad();
+        clearFallbackTimer();
+        reportError(event);
+        releaseSession();
+        emitEnd();
+      };
+      nextRecorder.onstop = () => {
+        if (finalizing && !disposed) {
+          void transcribe();
+        }
+      };
+      recorder = nextRecorder;
+      nextRecorder.start(100);
+    };
+
+    /** Drop silent audio and start a fresh recording without leaving listening mode. */
+    const recycleRecorder = () => {
+      if (disposed || finalizing || !stream) {
+        return;
+      }
+      const previous = recorder;
+      if (previous && previous.state === "recording") {
+        previous.ondataavailable = null;
+        previous.onstop = null;
+        try {
+          previous.stop();
+        } catch {
+          /* ignore */
+        }
+      }
+      startRecorder(stream);
+    };
+
+    const finalize = () => {
+      if (disposed || finalizing) {
+        return;
+      }
+      finalizing = true;
+      stopVad();
+      clearFallbackTimer();
+      if (recorder?.state === "recording") {
+        recorder.stop();
+      } else {
+        releaseSession();
+        emitEnd();
       }
     };
 
@@ -349,84 +402,42 @@ class LocalWhisperSpeechRecognitionProvider implements SpeechToTextProvider {
       start: () => {
         void (async () => {
           try {
-            await waitForVoiceBackend();
+            // Warm the backend check and the microphone in parallel.
+            const [, acquiredStream] = await Promise.all([
+              waitForVoiceBackend(),
+              microphoneHub.acquire(),
+            ]);
             if (disposed || finalizing) {
               return;
             }
-            stream = await navigator.mediaDevices.getUserMedia({
-              audio: {
-                channelCount: 1,
-                echoCancellation: true,
-                noiseSuppression: true,
-                autoGainControl: true,
-              },
-            });
-            if (disposed || finalizing) {
-              releaseStream();
-              return;
+            stream = acquiredStream;
+            startRecorder(acquiredStream);
+
+            if (microphoneHub.hasAnalyser()) {
+              vad = new VoiceActivityDetector({
+                onSpeechStart: () => {
+                  if (!disposed && !finalizing) {
+                    options.onSpeechStart?.();
+                  }
+                },
+                onSpeechEnd: finalize,
+                onMaxDuration: finalize,
+                onIdleTimeout: () => {
+                  // Nothing said for a while: discard the silent buffer so the
+                  // eventual upload stays small, and keep listening.
+                  recycleRecorder();
+                  vad?.resetIdle();
+                },
+              });
+              vad.start();
+            } else {
+              fallbackTimer = window.setTimeout(finalize, FALLBACK_MAX_RECORDING_MS);
             }
-            const mimeType = ["audio/webm;codecs=opus", "audio/webm"].find((type) =>
-              MediaRecorder.isTypeSupported(type)
-            );
-            recorder = mimeType
-              ? new MediaRecorder(stream, { mimeType })
-              : new MediaRecorder(stream);
-            recorder.ondataavailable = (event) => {
-              if (event.data.size) {
-                chunks.push(event.data);
-              }
-            };
-            recorder.onerror = (event) => {
-              clearPartialTranscriptionTimer();
-              reportError(event);
-              releaseStream();
-              releaseSession();
-            };
-            recorder.onstop = () => {
-              if (finalizing && !disposed) {
-                void transcribe();
-              } else {
-                releaseStream();
-              }
-            };
-            recorder.start(250);
-            partialTranscriptionTimer = window.setInterval(() => {
-              if (disposed || finalizing || partialTranscription) {
-                return;
-              }
 
-              const mimeType = recorder?.mimeType || "audio/webm";
-              const audio = new Blob(chunks.slice(), { type: mimeType });
-              if (audio.size < 100) {
-                return;
-              }
-
-              const transcription = transcribeAudio(audio, mimeType)
-                .then((result) => {
-                  if (!disposed && !finalizing && result.text.trim()) {
-                    options.onInterimResult?.(result.text.trim(), {
-                      language: result.language,
-                    });
-                  }
-                })
-                .catch((error: unknown) => {
-                  console.warn(
-                    "[Voice] Live transcription failed; final transcription will still be attempted.",
-                    error
-                  );
-                })
-                .finally(() => {
-                  if (partialTranscription === transcription) {
-                    partialTranscription = null;
-                  }
-                });
-              partialTranscription = transcription;
-            }, LIVE_TRANSCRIPTION_INTERVAL_MS);
             options.onAudioStart?.();
             options.onStart?.();
-            console.info("[Voice] Local audio recording started.");
           } catch (error) {
-            releaseStream();
+            stopVad();
             releaseSession();
             if (error instanceof DOMException) {
               const mapped = microphoneError(error);
@@ -434,34 +445,26 @@ class LocalWhisperSpeechRecognitionProvider implements SpeechToTextProvider {
             } else {
               reportError(error);
             }
-            options.onEnd?.();
+            emitEnd();
           }
         })();
       },
-      stop: () => {
-        if (disposed || finalizing) {
-          return;
-        }
-        finalizing = true;
-        clearPartialTranscriptionTimer();
-        if (recorder?.state === "recording") {
-          recorder.stop();
-        } else {
-          releaseStream();
-          releaseSession();
-          options.onEnd?.();
-        }
-      },
+      stop: finalize,
       abort: () => {
         disposed = true;
         finalizing = false;
-        clearPartialTranscriptionTimer();
+        stopVad();
+        clearFallbackTimer();
         if (recorder?.state === "recording") {
+          recorder.ondataavailable = null;
           recorder.onstop = null;
-          recorder.stop();
+          try {
+            recorder.stop();
+          } catch {
+            /* ignore */
+          }
         }
         chunks = [];
-        releaseStream();
         releaseSession();
       },
     };
@@ -482,21 +485,86 @@ export async function executeLocalVoiceCommand(
   return (await response.json()) as VoiceCommandResponse;
 }
 
+const MAX_SPEECH_CHUNK_CHARS = 190;
+
+/**
+ * Splits text into sentence-sized chunks. Chromium/WebView2 silently stops
+ * utterances longer than ~15 seconds without firing `onend`, which used to
+ * leave voice mode stuck in "speaking" until a timeout fired.
+ */
+export function splitTextForSpeech(text: string, maxChars = MAX_SPEECH_CHUNK_CHARS): string[] {
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (!normalized) {
+    return [];
+  }
+
+  const sentences = normalized.match(/[^.!?।]+[.!?।]+["')\]]*|[^.!?।]+$/g) ?? [normalized];
+  const chunks: string[] = [];
+  let current = "";
+
+  const append = (piece: string) => {
+    if (!piece) return;
+    const joined = current ? `${current} ${piece}` : piece;
+    if (joined.length <= maxChars) {
+      current = joined;
+      return;
+    }
+    if (current) {
+      chunks.push(current);
+    }
+    current = piece;
+  };
+
+  for (const rawSentence of sentences) {
+    const sentence = rawSentence.trim();
+    if (!sentence) continue;
+    if (sentence.length <= maxChars) {
+      append(sentence);
+      continue;
+    }
+    // Very long sentence: break on clause punctuation, then on word boundaries.
+    for (const clause of sentence.split(/(?<=[,;:])\s+/)) {
+      if (clause.length <= maxChars) {
+        append(clause);
+        continue;
+      }
+      for (const word of clause.split(" ")) {
+        append(word);
+      }
+    }
+  }
+  if (current) {
+    chunks.push(current);
+  }
+  return chunks;
+}
+
 class BrowserSpeechSynthesisProvider implements TextToSpeechProvider {
+  private generation = 0;
+
   constructor() {
     if (typeof window !== "undefined" && window.speechSynthesis) {
-      if (typeof window.speechSynthesis.onvoiceschanged !== "undefined") {
-        window.speechSynthesis.onvoiceschanged = () => {
+      try {
+        // Voices load asynchronously in Chromium; touch the list early.
+        window.speechSynthesis.getVoices?.();
+        window.speechSynthesis.addEventListener?.("voiceschanged", () => {
           try {
             window.speechSynthesis.getVoices();
-          } catch {}
-        };
+          } catch {
+            /* ignore */
+          }
+        });
+      } catch {
+        /* ignore */
       }
     }
   }
 
   isSupported(): boolean {
-    return typeof window !== "undefined" && Boolean(window.speechSynthesis && window.SpeechSynthesisUtterance);
+    return (
+      typeof window !== "undefined" &&
+      Boolean(window.speechSynthesis && window.SpeechSynthesisUtterance)
+    );
   }
 
   async speak(text: string, options: TextToSpeechOptions): Promise<void> {
@@ -505,69 +573,123 @@ class BrowserSpeechSynthesisProvider implements TextToSpeechProvider {
     }
 
     const synth = window.speechSynthesis;
-    synth.cancel();
+    const generation = ++this.generation;
+    try {
+      synth.cancel();
+    } catch {
+      /* ignore */
+    }
 
     const controller = AvatarController.getInstance();
     controller.startSpeaking({ text });
 
-    await new Promise<void>((resolve) => {
-      const utterance = new SpeechSynthesisUtterance(text);
+    const voice = this.resolveVoice(options);
+    const chunks = splitTextForSpeech(text);
+    let offset = 0;
+
+    try {
+      for (const chunk of chunks) {
+        if (generation !== this.generation) {
+          break;
+        }
+        const found = text.indexOf(chunk.slice(0, 16), offset);
+        const baseIndex = found >= 0 ? found : offset;
+        await this.speakChunk(chunk, options, voice, generation, (charIndex, charLength) => {
+          controller.handleWordBoundary(baseIndex + charIndex, charLength);
+        });
+        offset = baseIndex + Math.max(1, chunk.length - 2);
+      }
+    } finally {
+      if (generation === this.generation) {
+        controller.stopSpeaking();
+      }
+    }
+  }
+
+  stop(): void {
+    this.generation += 1;
+    if (this.isSupported()) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {
+        /* ignore */
+      }
+    }
+    AvatarController.getInstance().stopSpeaking();
+  }
+
+  private resolveVoice(options: TextToSpeechOptions): SpeechSynthesisVoice | null {
+    try {
+      const availableVoices = window.speechSynthesis.getVoices?.() ?? [];
+      if (options.voiceName && availableVoices.length > 0) {
+        const matchedVoice = availableVoices.find((item) => item.name === options.voiceName);
+        if (matchedVoice) {
+          return matchedVoice;
+        }
+      }
+      const langConfig = {
+        code: options.language || "en-US",
+        name: options.language || "en-US",
+        wakeWordVariants: [],
+      } as unknown as LanguageConfig;
+      return findBestVoiceForLanguage(langConfig);
+    } catch {
+      return null;
+    }
+  }
+
+  private speakChunk(
+    chunk: string,
+    options: TextToSpeechOptions,
+    voice: SpeechSynthesisVoice | null,
+    generation: number,
+    onBoundary: (charIndex: number, charLength: number) => void
+  ): Promise<void> {
+    const synth = window.speechSynthesis;
+    return new Promise<void>((resolve) => {
+      const utterance = new SpeechSynthesisUtterance(chunk);
       utterance.lang = options.language || "en-IN";
       utterance.rate = Math.max(0.5, Math.min(options.rate || 1, 2.0));
       utterance.pitch = Math.max(0.5, Math.min(options.pitch || 1, 1.5));
       utterance.volume = Math.max(0, Math.min(options.volume ?? 1, 1.0));
-
-      const availableVoices = synth.getVoices();
-
-      if (options.voiceName && availableVoices.length > 0) {
-        const matchedVoice = availableVoices.find((item) => item.name === options.voiceName);
-        if (matchedVoice) {
-          utterance.voice = matchedVoice;
-        }
+      if (voice) {
+        utterance.voice = voice;
       }
 
-      if (!utterance.voice) {
-        const langConfig = ({
-          code: options.language || "en-US",
-          name: options.language || "en-US",
-          wakeWordVariants: [],
-        } as unknown) as LanguageConfig;
-        const bestVoice = findBestVoiceForLanguage(langConfig);
-        if (bestVoice) {
-          utterance.voice = bestVoice;
-        }
-      }
-
-      let resolved = false;
+      let settled = false;
+      let watchdog: number | null = null;
+      let stopPoll: number | null = null;
       const done = () => {
-        if (!resolved) {
-          resolved = true;
-          controller.stopSpeaking();
-          resolve();
-        }
+        if (settled) return;
+        settled = true;
+        if (watchdog !== null) window.clearTimeout(watchdog);
+        if (stopPoll !== null) window.clearInterval(stopPoll);
+        resolve();
       };
 
       utterance.onend = done;
       utterance.onerror = done;
       utterance.onboundary = (event) => {
         if (event.name === "word") {
-          controller.handleWordBoundary(event.charIndex, event.charLength || 0);
+          onBoundary(event.charIndex, event.charLength || 0);
         }
       };
 
-      const maxSpeechMs = Math.max(3000, text.length * 120);
-      window.setTimeout(done, maxSpeechMs);
+      // Safety net: ~75ms per character at rate 1, plus slack.
+      const rate = Math.max(0.5, options.rate || 1);
+      watchdog = window.setTimeout(done, Math.max(3500, (chunk.length * 75) / rate + 2500));
+      // Resolve promptly if stop() was called from elsewhere.
+      stopPoll = window.setInterval(() => {
+        if (generation !== this.generation) done();
+      }, 120);
+
+      try {
+        synth.resume?.();
+      } catch {
+        /* ignore */
+      }
       synth.speak(utterance);
     });
-  }
-
-  stop(): void {
-    if (this.isSupported()) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch {}
-    }
-    AvatarController.getInstance().stopSpeaking();
   }
 }
 

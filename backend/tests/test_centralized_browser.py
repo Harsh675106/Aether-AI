@@ -198,7 +198,8 @@ async def test_no_external_chrome_process(browser_manager):
     assert browser_manager.session._browser is None or browser_manager.session._is_cdp_connected
     # The old standalone-launch implementation must not return.
     source = Path(__file__).parents[1] / "app" / "browser"
-    assert "chromium.launch" not in (source / "manager.py").read_text(encoding="utf-8")
+    for module in source.glob("*.py"):
+        assert "chromium.launch" not in module.read_text(encoding="utf-8"), module.name
     assert "new_context(" not in (source / "browser_session.py").read_text(encoding="utf-8")
     assert "new_page(" not in (source / "browser_session.py").read_text(encoding="utf-8")
 

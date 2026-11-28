@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+from urllib.parse import quote_plus
 
 from app.core.logging import get_logger
 from app.youtube.models import YouTubeCommand
@@ -42,6 +43,13 @@ class YouTubeCommandRouter:
 
     def __init__(self, youtube: YouTubeManager) -> None:
         self.youtube = youtube
+        self._pending_browser_url: str | None = None
+
+    def pop_browser_url(self) -> str | None:
+        """URL the desktop shell should open natively when browser automation is offline."""
+        url = self._pending_browser_url
+        self._pending_browser_url = None
+        return url
 
     async def execute(self, text: str, conversation_id: str | None = None) -> str | None:
         """Runs a recognized command; returns None when it is not a YouTube request."""
@@ -73,7 +81,23 @@ class YouTubeCommandRouter:
                 error=str(exc),
                 conversation_id=conversation_id,
             )
+            fallback_url = self._fallback_url(command)
+            if fallback_url and "unavailable" in str(exc).lower():
+                # Automation (CDP) is not attached yet: let the desktop shell open it.
+                self._pending_browser_url = fallback_url
+                if command.action in ("search", "search_play"):
+                    return (
+                        f"Opening YouTube results for {command.query!r} in the floating browser."
+                    )
+                return "Opening YouTube in the floating browser."
             return f"I couldn't complete that YouTube action: {exc}"
+
+    def _fallback_url(self, command: YouTubeCommand) -> str | None:
+        if command.action in ("search", "search_play") and command.query:
+            return f"https://www.youtube.com/results?search_query={quote_plus(command.query)}"
+        if command.action == "navigate":
+            return self.youtube.SECTION_URLS.get(command.section or "home")
+        return None
 
     def _parse(self, text: str) -> YouTubeCommand | None:
         query = text.strip().lower()
@@ -138,6 +162,10 @@ class YouTubeCommandRouter:
             ordinal = re.search(r"\b(first|second|third|fourth|fifth|\d+)(?:st|nd|rd|th)?\b", query)
             index = self._ordinal(ordinal.group(0)) if ordinal else None
             return YouTubeCommand("select_result", index=index)
+
+        play_query = self._play_query(query, has_youtube=has_youtube)
+        if play_query:
+            return YouTubeCommand("search_play", query=play_query)
 
         if has_youtube or has_video_context:
             if re.search(
@@ -230,14 +258,23 @@ class YouTubeCommandRouter:
             if re.search(r"\b(?:resume|play)\b", query):
                 return YouTubeCommand("play")
 
-        is_search = bool(self._SEARCH_PREFIX.search(query)) or (
+        # Generic "search/find X" is only a YouTube search when YouTube or video content
+        # is mentioned, and never when another site is named ("... on amazon").
+        is_search = (
+            bool(self._SEARCH_PREFIX.search(query)) and (has_youtube or has_video_context)
+        ) or (
             has_youtube
             and bool(re.search(r"\b(best|most viewed|latest|tutorial|course|playlist)\b", query))
         )
+        if is_search and not has_youtube and self._OTHER_SITE.search(query):
+            is_search = False
         if is_search:
             search_query = self._SEARCH_PREFIX.sub("", text.strip(), count=1).strip(" .")
             if has_youtube:
-                search_query = re.sub(r"\byoutube\b", "", search_query, flags=re.I).strip()
+                search_query = re.sub(
+                    r"\s+(?:on|in|from|at|using)\s+(?:youtube|yt)\b", "", search_query, flags=re.I
+                )
+                search_query = re.sub(r"\b(?:youtube|yt)\b", "", search_query, flags=re.I).strip()
             sort_by = self._search_sort(text)
             for qualifier in self._SEARCH_QUALIFIERS:
                 search_query = re.sub(qualifier, " ", search_query, flags=re.I)
@@ -280,6 +317,47 @@ class YouTubeCommandRouter:
         ):
             return YouTubeCommand("video_info")
         return None
+
+    _PLAY_CONTROL_TARGETS = re.compile(
+        r"^(?:it|this|that|video|the video|this video|that video|again|now|music|the music|"
+        r"youtube|yt|youtube music|on youtube|the youtube video|"
+        r"something|anything|next|previous|the next one|the previous one|"
+        r"(?:the\s+)?(?:first|second|third|fourth|fifth|\d+(?:st|nd|rd|th)?)(?:\s+(?:one|result|video))?)$"
+    )
+    _OTHER_SITE = re.compile(
+        r"\b(?:on|in|at|from|using)\s+(?:amazon|flipkart|google|bing|duckduckgo|wikipedia|"
+        r"github|reddit|stack ?overflow|maps|spotify|gaana|jiosaavn|apple music|amazon music|"
+        r"netflix|prime video|hotstar|imdb|linkedin|twitter|instagram|facebook|udemy|coursera)\b"
+    )
+    _MEDIA_HINT = re.compile(
+        r"\b(song|songs|music|video|videos|trailer|lofi|playlist|album|podcast|lyrics|"
+        r"gaana|bhajan|remix|cover|live performance|full movie|episode)\b"
+    )
+
+    @classmethod
+    def _play_query(cls, query: str, *, has_youtube: bool) -> str | None:
+        """Extract X from "play X on YouTube" / "play X song"; None for plain playback control."""
+        stripped = re.sub(r"^(?:youtube|yt)\s+", "", query.strip())
+        stripped = re.sub(r"^(?:please\s+|can you\s+|could you\s+)", "", stripped)
+        match = re.match(r"^play\s+(.+)$", stripped)
+        if not match:
+            return None
+        target = match.group(1).strip(" .!?")
+        target = re.sub(r"\s+(?:on|in|from|using|via)\s+(?:youtube|yt)(?:\s+music)?$", "", target).strip()
+        target = re.sub(r"\s+(?:for me|please|now)$", "", target).strip()
+        target = re.sub(r"^(?:me\s+)", "", target).strip()
+        if not target or target.startswith(("at ", "from ")):
+            return None
+        if cls._PLAY_CONTROL_TARGETS.match(target):
+            return None
+        if re.search(r"\b(?:speed|times|x speed|double speed|half speed|last video i watched|history)\b", target):
+            return None
+        mentions_youtube = has_youtube or bool(re.search(r"\b(?:youtube|yt)\b", query))
+        if not mentions_youtube and cls._OTHER_SITE.search(target):
+            return None
+        if not mentions_youtube and not cls._MEDIA_HINT.search(target):
+            return None
+        return target
 
     @classmethod
     def _ordinal(cls, value: str) -> int | None:

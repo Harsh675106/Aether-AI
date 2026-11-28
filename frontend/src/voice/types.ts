@@ -26,6 +26,10 @@ export type VoiceState = {
   listening: boolean;
   active: boolean;
   speaking: boolean;
+  /** VAD heard sustained speech in the current listening window. */
+  speechDetected?: boolean;
+  /** Non-fatal hint shown in the voice banner (e.g. "Can't hear you"). */
+  notice?: string | null;
   detectedLanguage?: string;
   detectedLanguageCode?: string;
   updatedAt: number;

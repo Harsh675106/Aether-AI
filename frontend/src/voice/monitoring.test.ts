@@ -1,4 +1,4 @@
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, vi } from "vitest";
 import { publishVoiceMonitoringEvent, resetVoiceMonitoringState, subscribeVoiceMonitoringEvents } from "./monitoring";
 import { AetherVoiceEngine } from "./engine";
 import type { MonitoringEvent } from "@/types/monitoring";

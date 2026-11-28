@@ -54,6 +54,36 @@ async def test_missing_active_tab_does_not_fall_back_to_another_tab(
     assert await session.get_page() is None
 
 
+class VisiblePage(ActivePage):
+    def __init__(self, url: str, visibility: str) -> None:
+        super().__init__(url, object())
+        self.visibility = visibility
+
+    async def evaluate(self, script: str) -> str:
+        assert script == "document.visibilityState"
+        return self.visibility
+
+
+@pytest.mark.asyncio
+async def test_stale_spa_url_uses_the_visible_tab_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    """YouTube changes its URL without a navigation event; the tab on screen is still the target."""
+    session = BrowserSessionManager(Settings(aether_env="testing"))
+    app_window = VisiblePage("http://localhost:5173/", "visible")
+    hidden_tab = VisiblePage("https://github.com/", "hidden")
+    shown_tab = VisiblePage("https://www.youtube.com/watch?v=abc", "visible")
+    session._browser = SimpleNamespace(contexts=[SimpleNamespace(pages=[app_window, hidden_tab, shown_tab])])
+    session._is_cdp_connected = True
+    session._active_url = "https://www.youtube.com/results?search_query=lofi"
+    monkeypatch.setattr("app.browser.browser_session.asyncio.sleep", AsyncMock())
+
+    assert await session.get_page() is shown_tab
+
+    # Nothing verifiably on screen (e.g. the browser is hidden) -> refuse.
+    shown_tab.visibility = "hidden"
+    session._active_url = "https://www.youtube.com/results?search_query=lofi"
+    assert await session.get_page() is None
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("full_page", "dimensions"),

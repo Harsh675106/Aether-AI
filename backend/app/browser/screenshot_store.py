@@ -25,9 +25,8 @@ class ScreenshotStore:
         self.settings = settings or Settings()
         self._memory_cache: dict[str, dict[str, Any]] = {}
         
-        # Database persistence path
-        backend_dir = Path(__file__).resolve().parents[2]
-        self._db_path = backend_dir / "data" / "screenshots.sqlite3"
+        # Database persistence path (configurable so tests never touch real data)
+        self._db_path = Path(self.settings.screenshot_db_path)
         self._db_path.parent.mkdir(parents=True, exist_ok=True)
         self._init_db()
         self._load_from_db()

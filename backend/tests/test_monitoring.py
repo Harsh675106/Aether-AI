@@ -67,10 +67,25 @@ def test_monitoring_websocket_emits_initial_event() -> None:
     app = create_app()
 
     with TestClient(app) as client:
-        with client.websocket_connect("/api/v1/monitoring/ws") as websocket:
+        signup = client.post(
+            "/api/v1/auth/signup",
+            json={"name": "Monitor", "email": "monitor@example.com", "password": "watching123"},
+        )
+        assert signup.status_code == 201, signup.text
+        token = signup.json()["token"]
+        with client.websocket_connect(f"/api/v1/monitoring/ws?token={token}") as websocket:
             snapshot = websocket.receive_json()
             initial_event = websocket.receive_json()
 
             assert snapshot["type"] == "snapshot"
             assert initial_event["type"] == "event"
             assert initial_event["payload"]["title"] == "Monitoring stream connected"
+
+
+def test_monitoring_websocket_requires_sign_in() -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    with TestClient(create_app()) as client:
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect("/api/v1/monitoring/ws?token=not-a-real-token") as websocket:
+                websocket.receive_json()

@@ -67,17 +67,33 @@ class LongStreamProvider(FakeProvider):
             yield f"chunk-{index}"
 
 
-def test_chat_streaming_endpoint_returns_sse_events() -> None:
-    client = TestClient(create_app())
-    response = client.post(
-        "/api/v1/chat/completions",
-        json={
-            "messages": [{"role": "user", "content": "Say hello from Aether."}],
-            "stream": True,
-            "conversation_id": "conv-test",
-        },
-        headers={"accept": "text/event-stream"},
-    )
+def test_chat_streaming_endpoint_returns_sse_events(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Isolated storage comes from conftest; the model is faked so no Ollama call is made.
+    from app.chat.orchestrator import ConversationOrchestrator
+
+    async def fake_stream(self, messages, **kwargs):  # type: ignore[no-untyped-def]
+        yield "Hello from Aether!"
+
+    monkeypatch.setattr(ConversationOrchestrator, "stream_response", fake_stream)
+    body = {
+        "messages": [{"role": "user", "content": "Say hello from Aether."}],
+        "stream": True,
+        "conversation_id": "conv-test",
+    }
+    with TestClient(create_app()) as client:
+        anonymous = client.post("/api/v1/chat/completions", json=body)
+        assert anonymous.status_code == 401
+
+        signup = client.post(
+            "/api/v1/auth/signup",
+            json={"name": "Chat Tester", "email": "chat@example.com", "password": "hello12345"},
+        )
+        token = signup.json()["token"]
+        response = client.post(
+            "/api/v1/chat/completions",
+            json=body,
+            headers={"accept": "text/event-stream", "authorization": f"Bearer {token}"},
+        )
 
     assert response.status_code == 200
     assert response.headers["content-type"].startswith("text/event-stream")
@@ -154,11 +170,13 @@ async def test_orchestrator_streams_every_chunk_from_llm() -> None:
         memory_manager=FakeMemoryManager(),
     )
 
+    # Empty chunks only carry stream metadata (route/status) for the client.
     response_chunks = [
         chunk
         async for chunk in orchestrator.stream_response(
             [{"role": "user", "content": "Explain DBMS in detail"}]
         )
+        if chunk
     ]
 
     assert len(response_chunks) == 60
@@ -331,3 +349,24 @@ def test_history_cleaning_removes_filler() -> None:
 
 
 
+
+
+@pytest.mark.asyncio
+async def test_web_answers_stop_before_a_model_written_source_list() -> None:
+    from app.chat.response_generator import GenerationContext, WEB_ANSWER_STOP_SEQUENCES
+
+    seen: dict[str, object] = {}
+
+    class CapturingProvider(FakeProvider):
+        async def stream_complete(self, prompt: str, *, metadata: object | None = None):
+            seen["metadata"] = metadata
+            yield "Answer [1]"
+
+    generator = ResponseGenerator(CapturingProvider())
+    chunks = [c async for c in generator.stream(GenerationContext(user_query="q", history=[], web_context="[1] source"))]
+    assert chunks == ["Answer [1]"]
+    assert list(seen["metadata"]["stop"]) == list(WEB_ANSWER_STOP_SEQUENCES)
+
+    seen.clear()
+    _ = [c async for c in generator.stream(GenerationContext(user_query="q", history=[]))]
+    assert "stop" not in (seen["metadata"] or {})

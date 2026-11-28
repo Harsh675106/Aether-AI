@@ -15,6 +15,20 @@ from app.core.settings import Settings
 
 logger = get_logger(__name__)
 
+# Pages that belong to Aether itself rather than a floating-browser tab:
+# the Vite dev server, the packaged Tauri app, and blank/internal pages.
+APP_PAGE_PREFIXES = (
+    "http://localhost",
+    "http://127.0.0.1",
+    "http://tauri.localhost",
+    "https://tauri.localhost",
+    "tauri://",
+    "about:blank",
+    "devtools://",
+    "chrome-extension://",
+    "edge://",
+)
+
 
 class BrowserSessionManager:
     """Manages the active session and CDP connection to the Aether Floating Browser."""
@@ -71,32 +85,69 @@ class BrowserSessionManager:
                     return matching_page
                 if attempt < 9:
                     await asyncio.sleep(0.1)
-            logger.error(
-                "active_browser_tab_not_found",
-                url=self._active_url,
-                tab_id=self._active_tab_id,
-            )
-            return None
+            # Single-page sites (YouTube, Gmail...) change their URL without a
+            # navigation event, so the last URL the app reported can be stale.
+            # Use a tab only if it is verifiably the one on screen (inactive
+            # tabs are hidden) — never automate some other background tab.
+            page = await self._visible_browser_page(require_visible=True)
+            if page is None:
+                logger.error(
+                    "active_browser_tab_not_found", url=self._active_url, tab_id=self._active_tab_id
+                )
+                return None
+            logger.info("active_browser_tab_url_changed", reported_url=self._active_url, now=page.url)
+            self._set_active_page(page)
+            return page
 
         pages = self._open_pages()
         if not pages:
             self._page = None
             self._context = None
             return None
-
-        if self._page in pages:
+        if self._page in pages and not self._is_app_page(self._page.url):
             return self._page
-
-        browser_pages = [
-            page
-            for page in pages
-            if not page.url.startswith(("http://localhost", "tauri://", "about:blank"))
-        ]
-        if not browser_pages:
+        page = await self._visible_browser_page(require_visible=False)
+        if page is None:
             return None
+        self._set_active_page(page)
+        return page
 
-        self._set_active_page(browser_pages[-1])
-        return self._page
+    @staticmethod
+    def _is_app_page(url: str) -> bool:
+        """Aether's own window (dev server or packaged app), not a website tab."""
+        return url.startswith(APP_PAGE_PREFIXES)
+
+    async def _visible_browser_page(self, *, require_visible: bool) -> Page | None:
+        """The floating-browser tab currently shown (inactive tabs are hidden).
+
+        With ``require_visible`` a page is returned only when the browser
+        confirms it is visible; otherwise the best candidate is used.
+        """
+        candidates = [page for page in self._open_pages() if not self._is_app_page(page.url)]
+        if not candidates:
+            return None
+        if len(candidates) == 1 and not require_visible:
+            return candidates[0]
+
+        visible: list[Page] = []
+        for page in candidates:
+            try:
+                state = await asyncio.wait_for(page.evaluate("document.visibilityState"), timeout=1.5)
+            except Exception:
+                continue
+            if state == "visible":
+                visible.append(page)
+        if require_visible and not visible:
+            return None
+        pool = visible or candidates
+        if self._active_url:
+            active_host = urlsplit(self._active_url).netloc.lower()
+            same_site = [page for page in pool if urlsplit(page.url).netloc.lower() == active_host]
+            if same_site:
+                return same_site[-1]
+        if self._page in pool:
+            return self._page
+        return pool[-1]
 
     def _open_pages(self) -> list[Page]:
         if not self._browser:
@@ -189,13 +240,7 @@ class BrowserSessionManager:
                     )
                 if self._page is None:
                     self._page = next(
-                        (
-                            page
-                            for page in pages
-                            if not page.url.startswith(
-                                ("http://localhost", "tauri://", "about:blank")
-                            )
-                        ),
+                        (page for page in pages if not self._is_app_page(page.url)),
                         pages[-1],
                     )
                 self._context = self._page.context

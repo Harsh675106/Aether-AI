@@ -1,4 +1,4 @@
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect, status
 
 from app.monitoring.service import get_monitoring_service
 
@@ -7,11 +7,27 @@ router = APIRouter()
 
 @router.websocket("/monitoring/ws")
 async def monitoring_ws(websocket: WebSocket) -> None:
-    await websocket.accept()
     container = getattr(getattr(websocket.app, "state", None), "container", None)
+
+    # Browsers cannot set headers on a WebSocket, so the session token comes
+    # as a query parameter.
+    token = websocket.query_params.get("token", "")
+    user = await container.auth_service().resolve(token) if container is not None and token else None
+    if user is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION, reason="Sign in to continue")
+        return
+
+    await websocket.accept()
     service = container.monitoring_service() if container is not None else get_monitoring_service()
 
-    await websocket.send_json({"type": "snapshot", "payload": service.snapshot()})
+    # Only show activity from this sign-in onward, so one account never sees
+    # what the previous account on this device was doing.
+    since_ms = user.session_started_at.timestamp() * 1000
+    snapshot = service.snapshot()
+    snapshot["events"] = [
+        event for event in snapshot.get("events", []) if float(event.get("timestamp") or 0) >= since_ms
+    ]
+    await websocket.send_json({"type": "snapshot", "payload": snapshot})
 
     connected_event = await service.publish_event(
         event_type="connection",

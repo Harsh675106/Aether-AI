@@ -18,7 +18,10 @@ class PlaceholderToolManager(ToolManager):
             "browser_search",
             "browser_screenshot",
             "browser_click",
+            "browser_click_text",
             "browser_type",
+            "browser_fill_search",
+            "browser_press_key",
             "browser_scroll",
             "browser_back",
             "browser_forward",
@@ -64,9 +67,37 @@ class PlaceholderToolManager(ToolManager):
             await browser_service.click_element(selector)
             return f"Clicked element matching selector '{selector}'"
 
+        elif name == "browser_click_text":
+            text = str(args.get("text") or args.get("target") or "").strip()
+            if not text:
+                raise ValueError("Argument 'text' is required for browser_click_text.")
+            clicked = await browser_service.click_text(text)
+            if not clicked:
+                raise RuntimeError(f"no visible element with the text '{text}' was found")
+            return f"Clicked '{text}'"
+
+        elif name == "browser_fill_search":
+            text = str(args.get("text") or args.get("target") or "").strip()
+            if not text:
+                raise ValueError("Argument 'text' is required for browser_fill_search.")
+            filled = await browser_service.fill_search(text, submit=bool(args.get("submit", True)))
+            if not filled:
+                raise RuntimeError("no search box or text field was found on this page")
+            return f"Typed '{text}' into the search box"
+
+        elif name == "browser_press_key":
+            key = str(args.get("key") or args.get("target") or "Enter")
+            await browser_service.press_key(key)
+            return f"Pressed {key}"
+
         elif name == "browser_type":
             selector = args.get("selector")
             text = args.get("text")
+            if text is not None and not selector:
+                filled = await browser_service.fill_search(str(text))
+                if not filled:
+                    raise RuntimeError("no search box or text field was found on this page")
+                return f"Typed '{text}' into the search box"
             if not selector or text is None:
                 raise ValueError("Arguments 'selector' and 'text' are required for browser_type.")
             await browser_service.type_text(selector, text)

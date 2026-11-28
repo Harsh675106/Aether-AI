@@ -179,6 +179,6 @@ class BrowserAutomation:
 
         logger.error("[BROWSER_MANAGER] Screenshot refused: embedded Chromium unavailable", external_browser_launch="DISABLED")
         raise RuntimeError(
-            "Aether Floating Browser is unavailable for screenshot capture; "
-            "external browser automation is disabled."
+            "there is no web page open in the floating browser to capture. "
+            "Open a page first, then ask for the screenshot again"
         )

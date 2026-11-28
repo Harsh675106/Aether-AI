@@ -2,36 +2,48 @@ import {
   executeLocalVoiceCommand,
   localWhisperSpeechRecognitionProvider,
   browserSpeechSynthesisProvider,
+  type SpeechToTextProvider,
 } from "./providers";
 import { publishVoiceMonitoringEvent } from "./monitoring";
-import { formatMarkdownForSpeech } from "./formatter";
+import { prepareSpeechText } from "./formatter";
 import type { VoiceEngineOptions, VoiceState } from "./types";
 
 const DEFAULT_CONVERSATION_ID = "frontend-voice";
-const STOP_PHRASES = ["stop listening", "go to sleep"];
-const RESUME_LISTEN_DELAY_MS = 400;
+const STOP_PHRASES = ["stop listening", "go to sleep", "stop voice mode", "goodbye aether"];
+/** The microphone stays open between turns, so resuming can be almost instant. */
+const RESUME_LISTEN_DELAY_MS = 150;
+const NO_SPEECH_RESTART_MS = 200;
+const TRANSIENT_RETRY_DELAY_MS = 900;
+const MAX_TRANSIENT_FAILURES = 3;
 
 function createId() {
   return crypto.randomUUID();
 }
 
 function normalizeTranscript(transcript: string) {
-  return transcript.replace(/\s+/g, " " ).trim();
+  return transcript.replace(/\s+/g, " ").trim();
 }
 
 function isStopPhrase(transcript: string) {
-  const normalized = transcript.toLowerCase();
+  const normalized = transcript.toLowerCase().replace(/[.!?,]+$/g, "").trim();
   return STOP_PHRASES.some((phrase) => normalized === phrase || normalized.startsWith(`${phrase} `));
 }
 
+/** Whisper sometimes returns punctuation-only or filler text for background noise. */
+function isMeaningfulTranscript(transcript: string) {
+  const letters = transcript.replace(/[^\p{L}\p{N}]+/gu, "");
+  return letters.length >= 2;
+}
+
 export class AetherVoiceEngine {
-  private readonly speechRecognition = localWhisperSpeechRecognitionProvider;
+  private readonly speechRecognition: SpeechToTextProvider = localWhisperSpeechRecognitionProvider;
   private readonly speechSynthesis = browserSpeechSynthesisProvider;
   private readonly listeners = new Set<(state: VoiceState) => void>();
   private readonly settings: Required<Omit<VoiceEngineOptions, "chatTransport">>;
   private chatTransport: VoiceEngineOptions["chatTransport"];
   private state: VoiceState;
-  private recognitionSession: { start: () => void; stop: () => void; abort: () => void } | null = null;
+  private recognitionSession: { start: () => void; stop: () => void; abort: () => void } | null =
+    null;
   private running = false;
   private paused = false;
   private sessionId: string | null = null;
@@ -39,10 +51,10 @@ export class AetherVoiceEngine {
   private streamedResponse = "";
   private stopRequested = false;
   private activeLanguage: { name: string; code: string };
-  private silenceTimer: number | null = null;
   private restartTimer: number | null = null;
   private recognitionGeneration = 0;
   private consecutiveNoSpeechErrors = 0;
+  private consecutiveTransientFailures = 0;
 
   // Centralized State Machine Flags
   private isMicActive = false;
@@ -53,14 +65,16 @@ export class AetherVoiceEngine {
     this.chatTransport = options.chatTransport;
     this.settings = {
       wakeWord: options.wakeWord ?? "",
-      language: options.language ?? (typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US"),
-      speechRate: options.speechRate ?? 1,
+      language:
+        options.language ??
+        (typeof navigator !== "undefined" && navigator.language ? navigator.language : "en-US"),
+      speechRate: options.speechRate ?? 1.05,
       speechPitch: options.speechPitch ?? 1,
       speechVolume: options.speechVolume ?? 1,
       voiceName: options.voiceName ?? null,
       continuousListening: options.continuousListening ?? true,
       autoRestart: options.autoRestart ?? true,
-      silenceTimeoutMs: options.silenceTimeoutMs ?? 1400,
+      silenceTimeoutMs: options.silenceTimeoutMs ?? 850,
       conversationId: options.conversationId ?? DEFAULT_CONVERSATION_ID,
     };
     this.conversationId = this.settings.conversationId;
@@ -75,9 +89,11 @@ export class AetherVoiceEngine {
       response: "",
       supported: this.isSupported(),
       error: null,
+      notice: null,
       listening: false,
       active: false,
       speaking: false,
+      speechDetected: false,
       detectedLanguage: this.activeLanguage.name,
       detectedLanguageCode: this.activeLanguage.code,
       updatedAt: Date.now(),
@@ -87,59 +103,47 @@ export class AetherVoiceEngine {
   private setMicrophoneActive(active: boolean): void {
     if (this.isMicActive === active) return;
     this.isMicActive = active;
-    if (active) {
-      this.publishEvent("voice_microphone_activated", "Microphone Activated", "Microphone hardware initialized and ready.", "info", "running", {
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-      });
-    } else {
-      this.publishEvent("voice_microphone_deactivated", "Microphone Deactivated", "Microphone hardware released.", "info", "stopped", {
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-      });
-    }
+    this.publishEvent(
+      active ? "voice_microphone_activated" : "voice_microphone_deactivated",
+      active ? "Microphone Activated" : "Microphone Deactivated",
+      active ? "Microphone hardware initialized and ready." : "Microphone hardware released.",
+      "info",
+      active ? "running" : "stopped",
+      { session_id: this.sessionId, conversation_id: this.conversationId }
+    );
   }
 
   private setListeningModeActive(active: boolean): void {
     if (this.isListeningModeActive === active) return;
     this.isListeningModeActive = active;
-    if (active) {
-      this.publishEvent("voice_listening_started", "Listening Started", "Listening for speech commands.", "info", "running", {
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-      });
-    } else {
-      this.publishEvent("voice_listening_stopped", "Listening Stopped", "Voice listening paused or ended.", "info", "stopped", {
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-      });
-    }
+    this.publishEvent(
+      active ? "voice_listening_started" : "voice_listening_stopped",
+      active ? "Listening Started" : "Listening Stopped",
+      active ? "Listening for speech commands." : "Voice listening paused or ended.",
+      "info",
+      active ? "running" : "stopped",
+      { session_id: this.sessionId, conversation_id: this.conversationId }
+    );
   }
 
   private setSpeakingActive(active: boolean): void {
     if (this.isSpeakingActive === active) return;
     this.isSpeakingActive = active;
-    if (active) {
-      this.publishEvent("voice_speaking", "Speaking Response Started", "The response is being spoken aloud.", "info", "running", {
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-      });
-    } else {
-      this.publishEvent("voice_speaking_stopped", "Speaking Response Stopped", "Voice playback completed.", "info", "complete", {
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-      });
-    }
+    this.publishEvent(
+      active ? "voice_speaking" : "voice_speaking_stopped",
+      active ? "Speaking Response Started" : "Speaking Response Stopped",
+      active ? "The response is being spoken aloud." : "Voice playback completed.",
+      "info",
+      active ? "running" : "complete",
+      { session_id: this.sessionId, conversation_id: this.conversationId }
+    );
   }
 
   private updateDetectedLanguage(code: string, forceEvent = false): void {
     const name = code;
     const isChanged = this.activeLanguage.code !== code;
     this.activeLanguage = { name, code };
-    this.updateState({
-      detectedLanguage: name,
-      detectedLanguageCode: code,
-    });
+    this.updateState({ detectedLanguage: name, detectedLanguageCode: code });
     if (isChanged || forceEvent) {
       this.publishEvent(
         "voice_language_detected",
@@ -147,18 +151,27 @@ export class AetherVoiceEngine {
         `Voice language set to ${name} (${code}).`,
         "info",
         "running",
-        {
-          language: name,
-          code,
-          session_id: this.sessionId,
-          conversation_id: this.conversationId,
-        }
+        { language: name, code, session_id: this.sessionId, conversation_id: this.conversationId }
       );
     }
   }
 
   updateChatTransport(chatTransport: VoiceEngineOptions["chatTransport"]): void {
     this.chatTransport = chatTransport;
+  }
+
+  /** Apply user preferences (from the Settings panel) without restarting the engine. */
+  updateSettings(
+    patch: Partial<
+      Pick<VoiceEngineOptions, "speechRate" | "speechPitch" | "voiceName" | "continuousListening">
+    >
+  ): void {
+    if (typeof patch.speechRate === "number") this.settings.speechRate = patch.speechRate;
+    if (typeof patch.speechPitch === "number") this.settings.speechPitch = patch.speechPitch;
+    if (patch.voiceName !== undefined) this.settings.voiceName = patch.voiceName ?? null;
+    if (typeof patch.continuousListening === "boolean") {
+      this.settings.continuousListening = patch.continuousListening;
+    }
   }
 
   subscribe(listener: (state: VoiceState) => void): () => void {
@@ -193,9 +206,14 @@ export class AetherVoiceEngine {
         active: false,
         speaking: false,
       });
-      this.publishEvent("voice_error", "Voice Error", "Speech recognition is not supported in this environment.", "error", "error", {
-        reason: "unsupported",
-      });
+      this.publishEvent(
+        "voice_error",
+        "Voice Error",
+        "Speech recognition is not supported in this environment.",
+        "error",
+        "error",
+        { reason: "unsupported" }
+      );
       return;
     }
 
@@ -203,6 +221,8 @@ export class AetherVoiceEngine {
     this.stopRequested = false;
     this.paused = false;
     this.streamedResponse = "";
+    this.consecutiveNoSpeechErrors = 0;
+    this.consecutiveTransientFailures = 0;
     this.sessionId = createId();
     this.conversationId = `${this.settings.conversationId}-${this.sessionId}`;
 
@@ -215,27 +235,41 @@ export class AetherVoiceEngine {
       response: "",
       supported: true,
       error: null,
+      notice: null,
       listening: false,
       active: false,
       speaking: false,
+      speechDetected: false,
     });
-    this.publishEvent("voice_started", "Voice Engine Started", "Voice services are initializing.", "info", "running", {
-      session_id: this.sessionId,
-      conversation_id: this.conversationId,
-    });
+    this.publishEvent(
+      "voice_started",
+      "Voice Engine Started",
+      "Voice services are initializing.",
+      "info",
+      "running",
+      { session_id: this.sessionId, conversation_id: this.conversationId }
+    );
 
     await this.beginListening();
   }
 
   async stop(): Promise<void> {
+    // Unmounting (or React StrictMode's double mount) calls stop() on an engine
+    // that never started — don't log a misleading "Voice Engine Stopped".
+    if (!this.running && this.state.phase === "idle") {
+      this.stopRequested = true;
+      this.speechRecognition.releaseMicrophone?.();
+      return;
+    }
+
     this.running = false;
     this.stopRequested = true;
     this.paused = true;
-    this.clearSilenceTimer();
     this.clearRestartTimer();
     this.recognitionGeneration += 1;
     this.speechSynthesis.stop();
     this.stopRecognition();
+    this.speechRecognition.releaseMicrophone?.();
 
     this.setSpeakingActive(false);
     this.setListeningModeActive(false);
@@ -246,24 +280,48 @@ export class AetherVoiceEngine {
       listening: false,
       active: false,
       speaking: false,
+      speechDetected: false,
+      notice: null,
     });
-    this.publishEvent("voice_stopped", "Voice Engine Stopped", "Voice engine interaction has been stopped.", "info", "stopped", {
-      session_id: this.sessionId,
-      conversation_id: this.conversationId,
-    });
+    this.publishEvent(
+      "voice_stopped",
+      "Voice Engine Stopped",
+      "Voice engine interaction has been stopped.",
+      "info",
+      "stopped",
+      { session_id: this.sessionId, conversation_id: this.conversationId }
+    );
   }
 
+  /**
+   * Mic button behaviour:
+   * - not running → start voice mode
+   * - listening → send what was said now (no need to wait for the silence timeout)
+   * - speaking → interrupt the reply and listen again immediately
+   * - anything else → stop voice mode
+   */
   async toggle(): Promise<void> {
-    if (this.running) {
-      if (this.state.phase === "listening") {
-        this.finishRecording();
-      } else {
-        await this.stop();
-      }
+    if (!this.running) {
+      await this.start();
       return;
     }
 
-    await this.start();
+    const phase = this.state.phase;
+    if (phase === "listening") {
+      this.finishRecording();
+      return;
+    }
+    if (phase === "speaking" || phase === "converting_to_speech") {
+      this.interrupt();
+      return;
+    }
+    await this.stop();
+  }
+
+  /** Stop the current spoken reply; the loop then returns to listening. */
+  interrupt(): void {
+    if (!this.running) return;
+    this.speechSynthesis.stop();
   }
 
   finishRecording(): void {
@@ -271,7 +329,6 @@ export class AetherVoiceEngine {
       return;
     }
 
-    this.clearSilenceTimer();
     this.updateState({ phase: "processing_speech", listening: false, active: true });
     this.setListeningModeActive(false);
     this.recognitionSession.stop();
@@ -287,114 +344,135 @@ export class AetherVoiceEngine {
     this.paused = false;
 
     // Keep the UI in "starting" until the recorder confirms that capture began.
-    this.updateState({
-      phase: "starting",
-      listening: false,
-      active: false,
-    });
+    this.updateState({ phase: "starting", listening: false, active: false, speechDetected: false });
 
     const sessionGeneration = ++this.recognitionGeneration;
+    const isCurrent = () =>
+      this.recognitionGeneration === sessionGeneration && this.running && !this.stopRequested;
+
     const session = this.speechRecognition.createSession({
       onStart: () => {
-        if (this.recognitionGeneration !== sessionGeneration || !this.running || this.stopRequested || this.paused) {
-          return;
-        }
-
+        if (!isCurrent() || this.paused) return;
         this.updateState({
           phase: "listening",
           listening: true,
           active: false,
           error: null,
+          speechDetected: false,
         });
-
         this.setMicrophoneActive(true);
         this.setListeningModeActive(true);
       },
       onAudioStart: () => {
-        if (this.recognitionGeneration !== sessionGeneration || !this.running || this.stopRequested) return;
-        this.publishEvent("voice_audio_start", "Microphone Audio Capturing", "Microphone audio track is actively delivering audio stream.", "info", "running", {
-          session_id: this.sessionId,
-          conversation_id: this.conversationId,
-        });
+        if (!isCurrent()) return;
+        this.publishEvent(
+          "voice_audio_start",
+          "Microphone Audio Capturing",
+          "Microphone audio track is actively delivering audio stream.",
+          "info",
+          "running",
+          { session_id: this.sessionId, conversation_id: this.conversationId }
+        );
+      },
+      onSpeechStart: () => {
+        if (!isCurrent() || this.state.phase !== "listening") return;
+        this.consecutiveNoSpeechErrors = 0;
+        this.updateState({ speechDetected: true, notice: null });
+        this.publishEvent(
+          "voice_speech_detected",
+          "Speech Detected",
+          "Voice activity detected — recording your request.",
+          "info",
+          "running",
+          { session_id: this.sessionId, conversation_id: this.conversationId }
+        );
       },
       onEnd: () => {
-        if (this.recognitionGeneration !== sessionGeneration || !this.running || this.stopRequested || this.paused) {
+        if (this.recognitionGeneration === sessionGeneration) {
           this.recognitionSession = null;
-          return;
-        }
-
-        this.recognitionSession = null;
-
-        if (this.settings.autoRestart) {
-          this.scheduleRestartListening();
         }
       },
       onUnderstanding: () => {
-        if (this.recognitionGeneration !== sessionGeneration || !this.running || this.stopRequested) {
-          return;
-        }
-        this.updateState({ phase: "understanding", listening: false, active: true });
+        if (!isCurrent()) return;
+        this.setListeningModeActive(false);
+        this.updateState({
+          phase: "processing_speech",
+          listening: false,
+          active: true,
+          speechDetected: false,
+        });
       },
       onInterimResult: (transcript, metadata) => {
-        if (
-          this.recognitionGeneration !== sessionGeneration ||
-          !this.running ||
-          this.stopRequested ||
-          this.paused ||
-          this.state.phase !== "listening"
-        ) {
-          return;
-        }
-
+        if (!isCurrent() || this.paused || this.state.phase !== "listening") return;
         const normalizedTranscript = normalizeTranscript(transcript);
-        if (!normalizedTranscript) {
-          return;
-        }
+        if (!normalizedTranscript) return;
         this.updateDetectedLanguage(metadata?.language || this.settings.language);
         this.updateState({ transcript: normalizedTranscript });
       },
       onResult: (transcript, isFinal, metadata) => {
-        if (this.recognitionGeneration !== sessionGeneration || !this.running || this.stopRequested || this.paused) {
-          return;
-        }
+        if (!isCurrent() || this.paused) return;
         this.consecutiveNoSpeechErrors = 0;
+        this.consecutiveTransientFailures = 0;
         void this.handleRecognitionResult(transcript, isFinal, metadata?.language);
       },
       onError: (message, rawErrorType) => {
-        if (this.recognitionGeneration !== sessionGeneration || !this.running || this.stopRequested || this.paused) {
-          return;
-        }
+        if (!isCurrent() || this.paused) return;
 
         const err = message.toLowerCase();
-        if (err.includes("aborted")) {
-          return;
-        }
+        if (err.includes("aborted")) return;
 
-        const isNoSpeech = err.includes("no speech") || err.includes("no-speech") || rawErrorType === "no-speech";
-
+        const isNoSpeech =
+          rawErrorType === "no-speech" || err.includes("no speech") || err.includes("no-speech");
         if (isNoSpeech) {
-          this.consecutiveNoSpeechErrors++;
-          this.publishEvent("voice_no_speech", "No Speech Detected", "Microphone is listening, but no words were heard. Check mic volume or speak louder.", "warning", "running", {
-            consecutive: this.consecutiveNoSpeechErrors,
+          this.consecutiveNoSpeechErrors += 1;
+          this.publishEvent(
+            "voice_no_speech",
+            "No Speech Detected",
+            "Microphone is listening, but no words were recognized.",
+            "warning",
+            "running",
+            { consecutive: this.consecutiveNoSpeechErrors }
+          );
+          this.updateState({
+            notice:
+              this.consecutiveNoSpeechErrors >= 3
+                ? "I can't hear you clearly — check your microphone or speak a little louder."
+                : null,
           });
-
-          if (this.consecutiveNoSpeechErrors >= 3) {
-            // After 3 quiet cycles, inform the user in the transcript placeholder
-            this.updateState({
-              transcript: "No speech heard yet — try speaking closer to your mic...",
-            });
-          }
-
-          this.scheduleRestartListening();
+          this.scheduleRestartListening(NO_SPEECH_RESTART_MS);
           return;
         }
 
-        void this.handleError(message, { reason: "local_voice_engine", raw_error: rawErrorType });
+        if (rawErrorType === "not-allowed" || rawErrorType === "audio-capture") {
+          void this.handleError(message, { reason: "microphone", raw_error: rawErrorType });
+          return;
+        }
+
+        // Backend busy / network blip: keep voice mode alive and retry.
+        this.consecutiveTransientFailures += 1;
+        if (this.consecutiveTransientFailures >= MAX_TRANSIENT_FAILURES) {
+          void this.handleError(message, { reason: "local_voice_engine", raw_error: rawErrorType });
+          return;
+        }
+        this.publishEvent("voice_retry", "Voice Retry", message, "warning", "running", {
+          attempt: this.consecutiveTransientFailures,
+          raw_error: rawErrorType,
+        });
+        this.updateState({ notice: `${message} Retrying…` });
+        this.scheduleRestartListening(TRANSIENT_RETRY_DELAY_MS);
       },
     });
 
     if (!session) {
-      await this.handleError("Unable to start local audio recording.", { reason: "session_unavailable" });
+      // A previous recording is still being transcribed; try again shortly.
+      this.consecutiveTransientFailures += 1;
+      if (this.consecutiveTransientFailures >= MAX_TRANSIENT_FAILURES + 2) {
+        await this.handleError("Unable to start local audio recording.", {
+          reason: "session_unavailable",
+        });
+        return;
+      }
+      this.scheduleRestartListening(300);
       return;
     }
 
@@ -403,9 +481,10 @@ export class AetherVoiceEngine {
     try {
       session.start();
     } catch (error) {
-      await this.handleError(error instanceof Error ? error.message : "Failed to start voice listening.", {
-        reason: "start_failure",
-      });
+      await this.handleError(
+        error instanceof Error ? error.message : "Failed to start voice listening.",
+        { reason: "start_failure" }
+      );
     }
   }
 
@@ -423,13 +502,6 @@ export class AetherVoiceEngine {
     this.recognitionSession = null;
   }
 
-  private clearSilenceTimer(): void {
-    if (this.silenceTimer !== null) {
-      window.clearTimeout(this.silenceTimer);
-      this.silenceTimer = null;
-    }
-  }
-
   private clearRestartTimer(): void {
     if (this.restartTimer !== null) {
       window.clearTimeout(this.restartTimer);
@@ -437,7 +509,7 @@ export class AetherVoiceEngine {
     }
   }
 
-  private scheduleRestartListening(): void {
+  private scheduleRestartListening(delayMs = 350): void {
     if (!this.running || this.stopRequested || this.paused) {
       return;
     }
@@ -449,7 +521,7 @@ export class AetherVoiceEngine {
         return;
       }
       void this.beginListening();
-    }, 350);
+    }, delayMs);
   }
 
   private async handleRecognitionResult(
@@ -458,22 +530,15 @@ export class AetherVoiceEngine {
     detectedLanguage?: string
   ): Promise<void> {
     if (!this.running || this.stopRequested) {
-      console.warn("[Voice:Engine] handleRecognitionResult called but engine is stopped — discarding.");
       return;
     }
 
     const normalizedTranscript = normalizeTranscript(transcript);
     if (!normalizedTranscript) {
-      console.warn("[Voice:Engine] handleRecognitionResult — transcript normalized to empty string, skipping.");
       return;
     }
 
-    console.log(`[Voice:Engine] 🎤 Speech received — isFinal=${isFinal} transcript="${normalizedTranscript}"`);
-
     this.updateDetectedLanguage(detectedLanguage || this.settings.language);
-    this.updateState({ transcript: normalizedTranscript });
-    this.clearSilenceTimer();
-
     this.updateState({
       transcript: normalizedTranscript,
       phase: isFinal ? "understanding" : "listening",
@@ -481,38 +546,28 @@ export class AetherVoiceEngine {
       listening: !isFinal,
     });
 
-    this.publishEvent("voice_recording_started", "Recording Command Started", "Capturing speech input.", "info", "running", {
-      transcript: normalizedTranscript,
-      session_id: this.sessionId,
-      conversation_id: this.conversationId,
-    });
-
-    if (isFinal) {
-      console.log(`[Voice:Engine] ✅ Final transcript — sending to handleSpokenCommand: "${normalizedTranscript}"`);
-      this.publishEvent("voice_speech_recognized", "Speech Recognized", `Recognized speech: "${normalizedTranscript}"`, "info", "running", {
-        transcript: normalizedTranscript,
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-      });
-      await this.handleSpokenCommand(normalizedTranscript);
+    if (!isFinal) {
       return;
     }
 
-    console.log(`[Voice:Engine] Interim transcript — waiting for silence debounce (${Math.min(this.settings.silenceTimeoutMs, 1000)}ms): "${normalizedTranscript}"`);
-    // Debounce end-of-speech detection for continuous speech pauses
-    this.silenceTimer = window.setTimeout(() => {
-      this.silenceTimer = null;
-      if (this.running && this.state.transcript) {
-        const currentTranscript = this.state.transcript;
-        console.log(`[Voice:Engine] Silence timeout fired — sending to handleSpokenCommand: "${currentTranscript}"`);
-        this.publishEvent("voice_speech_recognized", "Speech Recognized", `Recognized speech: "${currentTranscript}"`, "info", "running", {
-          transcript: currentTranscript,
-          session_id: this.sessionId,
-          conversation_id: this.conversationId,
-        });
-        void this.handleSpokenCommand(currentTranscript);
+    if (!isMeaningfulTranscript(normalizedTranscript)) {
+      this.scheduleRestartListening(NO_SPEECH_RESTART_MS);
+      return;
+    }
+
+    this.publishEvent(
+      "voice_speech_recognized",
+      "Speech Recognized",
+      `Recognized speech: "${normalizedTranscript}"`,
+      "info",
+      "running",
+      {
+        transcript: normalizedTranscript,
+        session_id: this.sessionId,
+        conversation_id: this.conversationId,
       }
-    }, Math.min(this.settings.silenceTimeoutMs, 1000));
+    );
+    await this.handleSpokenCommand(normalizedTranscript);
   }
 
   private async handleSpokenCommand(transcript: string): Promise<void> {
@@ -521,17 +576,16 @@ export class AetherVoiceEngine {
       return;
     }
 
-    // Strip optional wake word prefix (e.g. "Aether, open youtube" or "Hey Aether, open google" -> "open youtube")
-    const cleanedTranscript = rawTranscript
-      .replace(/^(?:hey\s+)?aether[,:\s]*/i, "")
-      .trim() || rawTranscript;
+    // Strip optional wake word prefix ("Aether, open youtube" / "Hey Aether, …").
+    const cleanedTranscript =
+      rawTranscript.replace(/^(?:(?:hey|hi|ok|okay)\s+)?(?:aether|ether|either)[,:.!\s]*/i, "").trim() ||
+      rawTranscript;
 
     if (isStopPhrase(cleanedTranscript)) {
       await this.stop();
       return;
     }
 
-    // End listening mode while processing command
     this.setListeningModeActive(false);
 
     const languageCode = this.activeLanguage.code;
@@ -549,48 +603,75 @@ export class AetherVoiceEngine {
       listening: false,
       active: true,
       speaking: false,
+      notice: null,
       detectedLanguage: queryLanguage.name,
       detectedLanguageCode: queryLanguage.code,
     });
-    this.publishEvent("voice_processing_speech", "Processing Speech", "Speech input is being prepared for the chatbot.", "info", "running", {
-      transcript: cleanedTranscript,
-      detected_language: queryLanguage.name,
-      detected_language_code: queryLanguage.code,
-      session_id: this.sessionId,
-      conversation_id: this.conversationId,
-    });
+    this.publishEvent(
+      "voice_processing_speech",
+      "Processing Speech",
+      "Speech input is being prepared for the chatbot.",
+      "info",
+      "running",
+      {
+        transcript: cleanedTranscript,
+        detected_language: queryLanguage.name,
+        detected_language_code: queryLanguage.code,
+        session_id: this.sessionId,
+        conversation_id: this.conversationId,
+      }
+    );
 
     this.pauseRecognition();
 
     try {
-      const command = await executeLocalVoiceCommand(cleanedTranscript);
       let response: string | null;
+      const command = await executeLocalVoiceCommand(cleanedTranscript).catch((error: unknown) => {
+        // The command endpoint is an optimisation — fall through to chat if it fails.
+        console.warn("[Voice] Local command check failed; sending to chat instead.", error);
+        return { handled: false, message: "", action_type: null };
+      });
+
       if (command.handled) {
         this.updateState({ phase: "executing" });
         response = command.message;
         this.chatTransport.addLocalResponse?.(cleanedTranscript, command.message);
       } else {
         this.updateState({ phase: "sending_to_chatbot" });
-        this.publishEvent("voice_sending_to_chatbot", "Sending to Chatbot", "User speech is being routed through the AI chat pipeline.", "info", "running", {
-          transcript: cleanedTranscript,
-          detected_language: queryLanguage.name,
-          detected_language_code: queryLanguage.code,
-          session_id: this.sessionId,
-          conversation_id: this.conversationId,
-        });
+        this.publishEvent(
+          "voice_sending_to_chatbot",
+          "Sending to Chatbot",
+          "User speech is being routed through the AI chat pipeline.",
+          "info",
+          "running",
+          {
+            transcript: cleanedTranscript,
+            detected_language: queryLanguage.name,
+            detected_language_code: queryLanguage.code,
+            session_id: this.sessionId,
+            conversation_id: this.conversationId,
+          }
+        );
 
+        // Voice shares the text chat's conversation so follow-ups work across both.
         response = await this.chatTransport.sendMessage(cleanedTranscript, {
-          conversationId: this.conversationId,
           source: "voice",
           onDelta: (delta, accumulated) => {
             if (delta && !this.state.phase.startsWith("receiving")) {
               this.updateState({ phase: "receiving_ai_response" });
-              this.publishEvent("voice_receiving_ai_response", "Receiving AI Response", "The chatbot is streaming a spoken answer.", "info", "running", {
-                session_id: this.sessionId,
-                conversation_id: this.conversationId,
-                detected_language: queryLanguage.name,
-                detected_language_code: queryLanguage.code,
-              });
+              this.publishEvent(
+                "voice_receiving_ai_response",
+                "Receiving AI Response",
+                "The chatbot is streaming a spoken answer.",
+                "info",
+                "running",
+                {
+                  session_id: this.sessionId,
+                  conversation_id: this.conversationId,
+                  detected_language: queryLanguage.name,
+                  detected_language_code: queryLanguage.code,
+                }
+              );
             }
 
             this.streamedResponse = accumulated;
@@ -599,22 +680,28 @@ export class AetherVoiceEngine {
         });
       }
 
+      if (!this.running || this.stopRequested) {
+        return;
+      }
+
       const finalResponse = response ?? this.streamedResponse;
       if (!finalResponse.trim()) {
         this.updateState({ phase: "completed", listening: false, active: false, speaking: false });
-        this.publishEvent("voice_completed", "Playback Completed", "No speech response was generated.", "info", "complete", {
-          session_id: this.sessionId,
-          conversation_id: this.conversationId,
-          detected_language: queryLanguage.name,
-          detected_language_code: queryLanguage.code,
-        });
-        if (this.running && this.settings.autoRestart && this.settings.continuousListening) {
+        this.publishEvent(
+          "voice_completed",
+          "Playback Completed",
+          "No speech response was generated.",
+          "info",
+          "complete",
+          { session_id: this.sessionId, conversation_id: this.conversationId }
+        );
+        if (this.settings.autoRestart && this.settings.continuousListening) {
           await this.restartListeningLoop();
         }
         return;
       }
 
-      const spokenText = formatMarkdownForSpeech(finalResponse);
+      const spokenText = prepareSpeechText(finalResponse);
 
       this.updateState({
         phase: "converting_to_speech",
@@ -623,14 +710,21 @@ export class AetherVoiceEngine {
         detectedLanguage: queryLanguage.name,
         detectedLanguageCode: queryLanguage.code,
       });
-      this.publishEvent("voice_converting_to_speech", "Converting Text to Speech", "Preparing the AI response for playback.", "info", "running", {
-        response_length: finalResponse.length,
-        spoken_length: spokenText.length,
-        detected_language: queryLanguage.name,
-        detected_language_code: queryLanguage.code,
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-      });
+      this.publishEvent(
+        "voice_converting_to_speech",
+        "Converting Text to Speech",
+        "Preparing the AI response for playback.",
+        "info",
+        "running",
+        {
+          response_length: finalResponse.length,
+          spoken_length: spokenText.length,
+          detected_language: queryLanguage.name,
+          detected_language_code: queryLanguage.code,
+          session_id: this.sessionId,
+          conversation_id: this.conversationId,
+        }
+      );
 
       this.updateState({ phase: "speaking", speaking: true });
       this.setSpeakingActive(true);
@@ -644,15 +738,25 @@ export class AetherVoiceEngine {
       });
 
       this.setSpeakingActive(false);
+      if (!this.running || this.stopRequested) {
+        return;
+      }
       this.updateState({ phase: "completed", listening: false, active: false, speaking: false });
-      this.publishEvent("voice_completed", "Playback Completed", "Voice response playback finished.", "info", "complete", {
-        session_id: this.sessionId,
-        conversation_id: this.conversationId,
-        detected_language: queryLanguage.name,
-        detected_language_code: queryLanguage.code,
-      });
+      this.publishEvent(
+        "voice_completed",
+        "Playback Completed",
+        "Voice response playback finished.",
+        "info",
+        "complete",
+        {
+          session_id: this.sessionId,
+          conversation_id: this.conversationId,
+          detected_language: queryLanguage.name,
+          detected_language_code: queryLanguage.code,
+        }
+      );
 
-      if (this.running && this.settings.autoRestart && this.settings.continuousListening) {
+      if (this.settings.autoRestart && this.settings.continuousListening) {
         await this.restartListeningLoop();
       }
     } catch (error) {
@@ -671,11 +775,11 @@ export class AetherVoiceEngine {
     this.paused = false;
     this.updateState({
       phase: "starting",
-      transcript: "",
       response: "",
       listening: false,
       active: false,
       speaking: false,
+      speechDetected: false,
     });
 
     await new Promise<void>((resolve) => {
@@ -691,7 +795,6 @@ export class AetherVoiceEngine {
 
   private pauseRecognition(): void {
     this.paused = true;
-    this.clearSilenceTimer();
     this.clearRestartTimer();
     this.recognitionGeneration += 1;
     this.stopRecognition();
@@ -701,9 +804,10 @@ export class AetherVoiceEngine {
     this.running = false;
     this.stopRequested = true;
     this.paused = true;
-    this.clearSilenceTimer();
+    this.clearRestartTimer();
     this.speechSynthesis.stop();
     this.stopRecognition();
+    this.speechRecognition.releaseMicrophone?.();
 
     this.setSpeakingActive(false);
     this.setListeningModeActive(false);
@@ -714,6 +818,8 @@ export class AetherVoiceEngine {
       listening: false,
       active: false,
       speaking: false,
+      speechDetected: false,
+      notice: null,
       error: message,
     });
     this.publishEvent("voice_error", "Voice Error", message, "error", "error", {

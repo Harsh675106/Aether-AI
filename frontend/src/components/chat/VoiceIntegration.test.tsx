@@ -4,6 +4,8 @@ import { describe, expect, it, vi, beforeEach } from "vitest";
 import { ChatPanelAether } from "./ChatPanelAether";
 import { MonitorPanel } from "../monitor/MonitorPanel";
 import { publishVoiceMonitoringEvent } from "@/voice/monitoring";
+import { ImageSearchProvider } from "@/components/image-search";
+import { VideoSearchProvider } from "@/components/videos";
 
 describe("Voice Integration", () => {
   beforeEach(() => {
@@ -35,7 +37,13 @@ describe("Voice Integration", () => {
   });
 
   it("renders microphone button in ChatPanelAether when supported", () => {
-    render(<ChatPanelAether />);
+    render(
+      <ImageSearchProvider>
+        <VideoSearchProvider>
+          <ChatPanelAether />
+        </VideoSearchProvider>
+      </ImageSearchProvider>
+    );
     const micButton = screen.getByTitle(/Start Voice Engine/i);
     expect(micButton).toBeInTheDocument();
   });

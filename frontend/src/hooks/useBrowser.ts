@@ -64,6 +64,24 @@ export function useBrowser() {
         }
         break;
 
+      case 'close-tab': {
+        const target =
+          command.tabTarget !== undefined || command.tabQuery
+            ? store.findTab(command.tabTarget ?? command.tabQuery ?? '')
+            : null;
+        if ((command.tabTarget !== undefined || command.tabQuery) && !target) return false;
+        await store.closeTab(target?.id);
+        break;
+      }
+
+      case 'close-other-tabs':
+        await store.closeOtherTabs();
+        break;
+
+      case 'close-all-tabs':
+        await store.closeAllTabs();
+        break;
+
       case 'always-on-top':
         if (command.alwaysOnTop !== undefined) {
           await store.setAlwaysOnTop(command.alwaysOnTop);

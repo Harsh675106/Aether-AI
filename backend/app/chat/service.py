@@ -5,7 +5,6 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
 
-
 from fastapi import HTTPException
 
 from app.chat.orchestrator import ConversationOrchestrator
@@ -17,7 +16,7 @@ from app.images.service import ImageSearchService, SearXNGImageSearchProvider
 from app.llm.ollama_provider import OllamaProvider
 from app.memory.history_store import ConversationHistoryStore
 from app.monitoring.service import MonitoringService
-from app.web.search import SearXNGClient, WebSearchPipeline
+from app.web.search import SearXNGClient, WebSearchPipeline, build_search_client
 
 logger = get_logger(__name__)
 
@@ -60,7 +59,7 @@ class ChatService:
         logger.info("initializing_chat_service")
 
         provider = OllamaProvider(settings)
-        search_client = web_search_client or SearXNGClient(settings.searxng_base_url)
+        search_client = web_search_client or build_search_client(settings)
         search_pipeline = WebSearchPipeline(
             search_client=search_client,
             monitoring_service=monitoring_service,
@@ -91,14 +90,21 @@ class ChatService:
     async def stream_completion(
         self,
         request: ChatCompletionRequest,
+        *,
+        user_id: str | None = None,
     ) -> AsyncIterator[ChatCompletionChunk]:
+        """Stream a reply. ``user_id`` scopes chat history and memory to that account."""
         if not request.messages:
             raise HTTPException(status_code=400, detail="At least one message is required")
 
         last_message = request.messages[-1].content
         request_source = None
+        page_context: dict[str, Any] | None = None
         if isinstance(request.user_metadata, dict):
             request_source = str(request.user_metadata.get("source") or "") or None
+            raw_page_context = request.user_metadata.get("page_context")
+            if isinstance(raw_page_context, dict):
+                page_context = raw_page_context
             video_results = request.user_metadata.get("video_results")
             selected_video = request.user_metadata.get("selected_video")
             self.orchestrator.set_video_context(
@@ -127,19 +133,25 @@ class ChatService:
             async for token in self.orchestrator.stream_response(
                 [message.model_dump() for message in request.messages],
                 conversation_id=request.conversation_id,
+                user_id=user_id,
                 system_prompt=request.system_prompt,
                 temperature=request.temperature,
                 max_tokens=request.max_tokens,
                 top_p=request.top_p,
                 request_source=request_source,
+                page_context=page_context,
             ):
                 image_metadata = self.orchestrator.pop_image_search_metadata()
                 video_metadata = self.orchestrator.pop_video_search_metadata()
-                metadata: dict[str, Any] = {}
+                # route / status / browser_url for the frontend (see ConversationOrchestrator)
+                stream_metadata = self.orchestrator.pop_stream_metadata()
+                metadata: dict[str, Any] = dict(stream_metadata or {})
                 if image_metadata:
                     metadata["image_search"] = image_metadata
                 if video_metadata:
                     metadata["video_search"] = video_metadata
+                if not token and not metadata:
+                    continue
                 yield ChatCompletionChunk(
                     delta=token,
                     conversation_id=request.conversation_id,

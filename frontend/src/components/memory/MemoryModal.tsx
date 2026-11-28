@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion } from "framer-motion";
 import {
   BrainCircuit,
   Clock3,
@@ -7,10 +7,13 @@ import {
   RefreshCw,
   Search,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 
-import { apiGet } from "@/services/apiClient";
+import { apiDelete, apiGet } from "@/services/apiClient";
+import { DockSheet } from "@/components/dock/DockSheet";
+import { sheetItemVariants, sheetListVariants } from "@/components/dock/sheetMotion";
 
 type MemoryItem = {
   id: string;
@@ -91,48 +94,47 @@ export function MemoryModal({ isOpen, onClose }: MemoryModalProps) {
     else void loadMemories();
   };
 
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  /** Forget a memory Aether got wrong or should no longer use. */
+  const forgetMemory = async (memory: MemoryItem) => {
+    if (!memory.id || deletingId) return;
+    setDeletingId(memory.id);
+    setError(null);
+    try {
+      await apiDelete(`/memory/${encodeURIComponent(memory.id)}`);
+      setMemories((current) => current.filter((item) => item.id !== memory.id));
+      setCount((current) => Math.max(0, current - 1));
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Unable to forget that memory.");
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
   const showAll = () => {
     setQuery("");
     void loadMemories();
   };
 
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          onClick={onClose}
-          className="fixed inset-0 z-[82] flex items-center justify-center bg-slate-950/65 p-3 backdrop-blur-md sm:p-6"
-        >
-          <motion.section
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="memory-title"
-            initial={{ opacity: 0, y: 20, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 16, scale: 0.98 }}
-            transition={{ duration: 0.24, ease: "easeOut" }}
-            onClick={(event) => event.stopPropagation()}
-            className="relative flex max-h-[92vh] w-full max-w-5xl flex-col overflow-hidden rounded-[2rem] border border-violet-200/20 bg-[rgba(6,12,27,0.97)] text-white shadow-[0_35px_120px_rgba(91,33,182,0.2)]"
-          >
+    <DockSheet open={isOpen} onClose={onClose} accent="violet" size="lg" labelledBy="memory-title" zIndex={82} className="h-[min(84vh,52rem)]">
             <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_left,_rgba(167,139,250,0.14),transparent_35%),radial-gradient(circle_at_bottom_right,_rgba(34,211,238,0.09),transparent_35%)]" />
             <header className="relative border-b border-white/10 px-5 py-5 sm:px-8 sm:py-7">
               <div className="flex items-start justify-between gap-5">
                 <div className="flex min-w-0 items-center gap-3.5">
-                  <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl border border-violet-200/20 bg-gradient-to-br from-violet-300/20 to-cyan-300/10 text-violet-100 shadow-[0_0_26px_rgba(167,139,250,0.13)]">
+                  <div className="dock-sheet__icon relative flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl">
                     <BrainCircuit className="h-6 w-6" />
                   </div>
                   <div className="min-w-0">
                     <p className="flex items-center gap-2 text-[10px] font-semibold uppercase tracking-[0.34em] text-violet-200/75">
                       <Sparkles className="h-3.5 w-3.5" /> Aether recall
                     </p>
-                    <h2 id="memory-title" className="mt-1 text-2xl font-semibold tracking-tight text-white">
+                    <h2 id="memory-title" className="dock-sheet__title mt-1 text-2xl font-semibold tracking-tight">
                       Memory
                     </h2>
                     <p className="mt-1 text-xs text-slate-300/55">
-                      Personal facts and preferences Aether can recall in future conversations.
+                      Personal facts and preferences Aether remembers across sessions. Remove anything that is wrong.
                     </p>
                   </div>
                 </div>
@@ -203,16 +205,29 @@ export function MemoryModal({ isOpen, onClose }: MemoryModalProps) {
                   <span className="text-xs uppercase tracking-[0.24em]">Reaching into memory</span>
                 </div>
               ) : memories.length ? (
-                <div className="grid gap-3 md:grid-cols-2">
+                <motion.div variants={sheetListVariants} initial="hidden" animate="show" className="grid gap-3 md:grid-cols-2">
                   {memories.map((memory, index) => (
                     <motion.article
                       key={memory.id || `${memory.content}-${index}`}
-                      initial={{ opacity: 0, y: 8 }}
-                      animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: Math.min(index * 0.025, 0.25), duration: 0.22 }}
-                      className="rounded-2xl border border-white/[0.09] bg-white/[0.035] p-4 transition hover:border-violet-200/20 hover:bg-white/[0.055] sm:p-5"
+                      variants={sheetItemVariants}
+                      whileHover={{ y: -4, scale: 1.01 }}
+                      className="dock-card p-4 sm:p-5"
                     >
-                      <p className="text-sm leading-6 text-slate-100/90">{memory.content}</p>
+                      <div className="flex items-start gap-2">
+                        <p className="min-w-0 flex-1 text-sm leading-6 text-slate-100/90">{memory.content}</p>
+                        {memory.id && (
+                          <button
+                            type="button"
+                            onClick={() => void forgetMemory(memory)}
+                            disabled={deletingId !== null}
+                            title="Forget this memory"
+                            aria-label={`Forget: ${memory.content}`}
+                            className="-mr-1 -mt-1 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-white/35 transition hover:bg-rose-400/10 hover:text-rose-200 disabled:opacity-40"
+                          >
+                            {deletingId === memory.id ? <Loader2 className="h-4 w-4 animate-spin" /> : <Trash2 className="h-4 w-4" />}
+                          </button>
+                        )}
+                      </div>
                       <div className="mt-4 flex flex-wrap items-center gap-x-3 gap-y-1 border-t border-white/[0.07] pt-3 text-[10px] uppercase tracking-[0.13em] text-white/35">
                         <span className="rounded-full border border-violet-200/10 bg-violet-300/[0.06] px-2 py-1 text-violet-100/60">
                           {memory.source || "conversation"}
@@ -231,7 +246,7 @@ export function MemoryModal({ isOpen, onClose }: MemoryModalProps) {
                       </div>
                     </motion.article>
                   ))}
-                </div>
+                </motion.div>
               ) : (
                 <div className="flex min-h-64 flex-col items-center justify-center text-center">
                   <div className="flex h-14 w-14 items-center justify-center rounded-2xl border border-violet-200/15 bg-violet-300/[0.06] text-violet-100/55">
@@ -248,9 +263,6 @@ export function MemoryModal({ isOpen, onClose }: MemoryModalProps) {
                 </div>
               )}
             </main>
-          </motion.section>
-        </motion.div>
-      )}
-    </AnimatePresence>
+    </DockSheet>
   );
 }

@@ -5,47 +5,61 @@ general:
   instance_name: "Aether SearXNG Multi-Engine Search"
 
 search:
-  safe_search: 0
+  safe_search: 1
   autocomplete: ""
   default_lang: "en"
+  # Aether's backend talks to SearXNG with format=json.
   formats:
     - html
     - json
+  # Temporarily suspend engines that fail (CAPTCHA, rate limit, timeout)
+  # instead of waiting on them for every query.
+  ban_time_on_fail: 10
+  max_ban_time_on_fail: 300
 
 server:
   bind_address: 0.0.0.0
   port: 8080
   secret_key: "aether-local-searxng-secret-2026"
   base_url: http://127.0.0.1:8080/
+  # Local-only instance used by the Aether backend: no bot limiter.
+  limiter: false
+  public_instance: false
   image_proxy: false
   default_http_headers:
     X-Content-Type-Options: nosniff
     X-XSS-Protection: 1; mode=block
 
 outgoing:
-  request_timeout: 5.0
-  max_request_timeout: 10.0
+  # SearXNG answers when the slowest engine returns, so keep these tight.
+  request_timeout: 3.5
+  max_request_timeout: 6.0
   pool_connections: 100
   pool_maxsize: 25
   enable_http2: true
 
 engines:
-  # General Engines
+  # General web engines
+  # Plain Bing scraping returns unrelated (sometimes adult) pages from a home IP;
+  # Bing News below stays on. Aether also queries Wikipedia and Google News directly.
   - name: bing
-    disabled: false
-    weight: 2.0
+    disabled: true
 
   - name: duckduckgo
     disabled: false
     weight: 1.5
 
+  - name: brave
+    disabled: false
+    weight: 1.4
+
   - name: google
     disabled: false
-    weight: 1.0
+    weight: 1.2
 
   - name: wikipedia
     disabled: false
-    weight: 1.2
+    weight: 1.3
 
   - name: wikidata
     disabled: false
@@ -53,25 +67,19 @@ engines:
 
   - name: mojeek
     disabled: false
-    weight: 1.2
+    weight: 1.0
 
+  # Frequently CAPTCHA/rate-limited or slow on local instances.
   - name: yahoo
-    disabled: false
-    weight: 1.0
-
-  - name: brave
-    disabled: false
-    weight: 1.0
+    disabled: true
 
   - name: qwant
-    disabled: false
-    weight: 1.0
+    disabled: true
 
   - name: startpage
-    disabled: false
-    weight: 1.0
+    disabled: true
 
-  # News & Up-To-Date Engines
+  # News and fresh sources
   - name: google news
     disabled: false
     weight: 1.5
@@ -80,18 +88,21 @@ engines:
     disabled: false
     weight: 1.5
 
-  - name: yahoo news
-    disabled: false
-    weight: 1.0
-
   - name: reuters
     disabled: false
-    weight: 1.2
+    weight: 1.3
 
-  # IT & Tech
+  - name: yahoo news
+    disabled: true
+
+  # IT and developer sources
   - name: github
     disabled: false
     weight: 1.0
+
+  - name: stackoverflow
+    disabled: false
+    weight: 1.3
 
   - name: npm
     disabled: false
@@ -101,16 +112,26 @@ engines:
     disabled: false
     weight: 1.0
 
-  # Science & Academia
+  # Science and academia
   - name: arxiv
     disabled: false
     weight: 1.0
 
+  # Wikimedia side projects match many words but rarely answer questions.
   - name: wikibooks
-    disabled: false
-    weight: 1.0
+    disabled: true
+  - name: wikinews
+    disabled: true
+  - name: wikiquote
+    disabled: true
+  - name: wikisource
+    disabled: true
+  - name: wikiversity
+    disabled: true
+  - name: wikivoyage
+    disabled: true
 
-  # Images
+  # Images (used by Aether's image search)
   - name: bing images
     disabled: false
     weight: 2.0
@@ -123,14 +144,14 @@ engines:
     disabled: false
     weight: 1.0
 
-  # Videos (enabled by the SearXNG videos category)
+  # Videos (used by Aether's video search through the "videos" category)
   - name: youtube
     disabled: false
     weight: 2.0
 
   - name: dailymotion
     disabled: false
-    weight: 1.2
+    weight: 1.0
 
   - name: vimeo
     disabled: false

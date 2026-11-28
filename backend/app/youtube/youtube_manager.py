@@ -78,7 +78,16 @@ class YouTubeManager:
         self._selected: dict[str, dict[str, Any]] = {}
 
     async def is_active(self) -> bool:
-        host = urlsplit(await self.browser.get_current_url()).hostname
+        # Prefer the URL the desktop shell syncs to the session (/browser/active-page):
+        # it needs no CDP round-trip, so ordinary chat messages are not delayed by a
+        # connection attempt to the embedded browser.
+        session = getattr(self.browser, "session", None)
+        synced_url = getattr(session, "current_url", None) if session is not None else None
+        if isinstance(synced_url, str):
+            current_url = synced_url
+        else:
+            current_url = await self.browser.get_current_url()
+        host = urlsplit(current_url or "").hostname
         return bool(
             host and any(host == domain or host.endswith(f".{domain}") for domain in _YOUTUBE_HOSTS)
         )
@@ -91,6 +100,8 @@ class YouTubeManager:
             return await self.search(command.query or "", conversation_id, command.sort_by)
         if action == "select_result":
             return await self.select_result(command.index or 1, conversation_id)
+        if action == "search_play":
+            return await self.search_and_play(command.query or "", conversation_id)
         if action == "history_play":
             return await self.play_latest_history(conversation_id)
         if action == "history_search":
@@ -188,6 +199,24 @@ class YouTubeManager:
             )
         lines.append("Say “open the second result” to choose one.")
         return "\n".join(lines)
+
+    async def search_and_play(self, query: str, conversation_id: str | None) -> str:
+        """Search YouTube and immediately play the top video result."""
+        if not query.strip():
+            return "Tell me what you'd like me to play on YouTube."
+        url = f"https://www.youtube.com/results?search_query={quote_plus(query.strip())}"
+        await self.browser.navigate(url)
+        results = await self._read_results()
+        self._results[self._key(conversation_id)] = results
+        if not results:
+            return (
+                f"I searched YouTube for {query!r}, but no playable video results "
+                "were available on the page."
+            )
+        outcome = await self.select_result(1, conversation_id)
+        if outcome.startswith("Playing result 1: "):
+            return f"▶️ Playing {outcome.removeprefix('Playing result 1: ')}"
+        return outcome
 
     async def select_result(self, index: int, conversation_id: str | None) -> str:
         results = self._results.get(self._key(conversation_id), [])

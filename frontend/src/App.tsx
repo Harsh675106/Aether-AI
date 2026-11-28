@@ -1,5 +1,6 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { RouterProvider } from "react-router-dom";
+import { AuthGate } from "@/components/auth/AuthGate";
 import { ImageSearchModal, ImageSearchProvider } from "@/components/image-search";
 import { FilesModal, FilesProvider } from "@/components/files";
 import { BrowserProvider } from "@/components/browser";
@@ -17,19 +18,21 @@ const queryClient = new QueryClient({
 
 export function App() {
   return (
-    <ImageSearchProvider>
-      <VideoSearchProvider>
-        <FilesProvider>
-          <BrowserProvider>
-            <QueryClientProvider client={queryClient}>
-              <RouterProvider router={router} />
-              <ImageSearchModal />
-              <VideosModal />
-              <FilesModal />
-            </QueryClientProvider>
-          </BrowserProvider>
-        </FilesProvider>
-      </VideoSearchProvider>
-    </ImageSearchProvider>
+    <AuthGate>
+      <ImageSearchProvider>
+        <VideoSearchProvider>
+          <FilesProvider>
+            <BrowserProvider>
+              <QueryClientProvider client={queryClient}>
+                <RouterProvider router={router} />
+                <ImageSearchModal />
+                <VideosModal />
+                <FilesModal />
+              </QueryClientProvider>
+            </BrowserProvider>
+          </FilesProvider>
+        </VideoSearchProvider>
+      </ImageSearchProvider>
+    </AuthGate>
   );
 }

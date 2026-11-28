@@ -54,8 +54,26 @@ def video_id_for_url(url: str) -> str:
     return hashlib.sha256(canonical_video_url(url).encode("utf-8")).hexdigest()
 
 
+def _record_id(video_id: str, user_id: str | None) -> str:
+    """Storage id: each user has their own copy of a saved video."""
+    if user_id is None:
+        return video_id
+    return hashlib.sha256(f"{user_id}:{video_id}".encode("utf-8")).hexdigest()
+
+
+def _owner_filter(user_id: str | None) -> dict[str, Any]:
+    if user_id is None:
+        return {"kind": "saved_video"}
+    return {"$and": [{"kind": "saved_video"}, {"user_id": user_id}]}
+
+
 class SavedVideoStore:
-    """Persist saved video metadata in a dedicated ChromaDB collection."""
+    """Persist saved video metadata in a dedicated ChromaDB collection.
+
+    The public video ``id`` stays the hash of the canonical URL (the app
+    matches search results against it); with ``user_id`` each account keeps
+    its own list.
+    """
 
     collection_name = "aether_saved_videos"
 
@@ -68,10 +86,10 @@ class SavedVideoStore:
         )
         self.collection = client.get_or_create_collection(name=self.collection_name)
 
-    async def save(self, payload: Mapping[str, Any]) -> dict[str, Any]:
+    async def save(self, payload: Mapping[str, Any], *, user_id: str | None = None) -> dict[str, Any]:
         video_url = str(payload["video_url"])
         video_id = video_id_for_url(video_url)
-        existing = await self.get(video_id)
+        existing = await self.get(video_id, user_id=user_id)
         saved_at = (
             str(existing["saved_at"])
             if existing
@@ -83,26 +101,27 @@ class SavedVideoStore:
             "video_url": canonical_video_url(video_url),
             "saved_at": saved_at,
         }
+        metadata: dict[str, Any] = {
+            "kind": "saved_video",
+            "video_id": video_id,
+            "title": str(payload.get("title", "")),
+            "video_url": record["video_url"],
+            "saved_at": saved_at,
+        }
+        if user_id is not None:
+            metadata["user_id"] = user_id
         await asyncio.to_thread(
             self.collection.upsert,
-            ids=[video_id],
+            ids=[_record_id(video_id, user_id)],
             documents=[json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)],
-            metadatas=[
-                {
-                    "kind": "saved_video",
-                    "video_id": video_id,
-                    "title": str(payload.get("title", "")),
-                    "video_url": record["video_url"],
-                    "saved_at": saved_at,
-                }
-            ],
+            metadatas=[metadata],
         )
         return record
 
-    async def get(self, video_id: str) -> dict[str, Any] | None:
+    async def get(self, video_id: str, *, user_id: str | None = None) -> dict[str, Any] | None:
         data = await asyncio.to_thread(
             self.collection.get,
-            ids=[video_id],
+            ids=[_record_id(video_id, user_id)],
             include=["documents"],
         )
         documents = list(data.get("documents") or [])
@@ -115,10 +134,11 @@ class SavedVideoStore:
         *,
         query: str | None = None,
         limit: int | None = None,
+        user_id: str | None = None,
     ) -> list[dict[str, Any]]:
         data = await asyncio.to_thread(
             self.collection.get,
-            where={"kind": "saved_video"},
+            where=_owner_filter(user_id),
             include=["documents"],
         )
         videos = [self._decode(document) for document in data.get("documents") or [] if document]
@@ -136,11 +156,11 @@ class SavedVideoStore:
         videos.sort(key=lambda video: str(video.get("saved_at") or ""), reverse=True)
         return videos if limit is None else videos[:limit]
 
-    async def remove(self, video_id: str) -> bool:
-        existing = await self.get(video_id)
+    async def remove(self, video_id: str, *, user_id: str | None = None) -> bool:
+        existing = await self.get(video_id, user_id=user_id)
         if existing is None:
             return False
-        await asyncio.to_thread(self.collection.delete, ids=[video_id])
+        await asyncio.to_thread(self.collection.delete, ids=[_record_id(video_id, user_id)])
         return True
 
     @staticmethod

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
+import { motion } from "framer-motion";
 import {
   Bookmark,
   Check,
@@ -16,6 +16,8 @@ import {
 import { useVideoSearch } from "./VideoSearchContext";
 import type { VideoResult } from "./types";
 import { useBrowserStore } from "@/stores/browserStore";
+import { DockSheet } from "@/components/dock/DockSheet";
+import { sheetItemVariants, sheetListVariants } from "@/components/dock/sheetMotion";
 
 type PlatformFilter = "all" | "youtube" | "other";
 type DurationFilter = "all" | "short" | "medium" | "long";
@@ -59,7 +61,7 @@ function VideoCard({
   const published = formatPublished(video.published_at);
 
   return (
-    <article className="group overflow-hidden rounded-2xl border border-white/10 bg-slate-950/55 shadow-[0_12px_42px_rgba(2,8,23,0.28)] transition duration-300 hover:-translate-y-1 hover:border-cyan-300/30 hover:shadow-[0_18px_48px_rgba(8,145,178,0.16)]">
+    <article className="dock-card group h-full overflow-hidden">
       <div className="relative aspect-video overflow-hidden bg-slate-900">
         {video.thumbnail_url && !thumbnailFailed ? (
           <img
@@ -184,9 +186,11 @@ export function VideosModal() {
       const url = new URL(video.video_url);
       if (!["http:", "https:"].includes(url.protocol)) throw new Error("Unsupported video URL");
       videos.select(video);
+      // Opening from this sheet raises the complete browser (frame + page)
+      // above the sheet; the results stay underneath for picking another video.
       if (browser.state.isOpen) {
-        await browser.navigateBrowser(url.toString());
         if (!browser.state.isVisible) await browser.showBrowser();
+        await browser.navigateBrowser(url.toString());
       } else {
         await browser.openBrowser(url.toString());
       }
@@ -214,24 +218,7 @@ export function VideosModal() {
     .some((video) => video.published_at && Date.parse(video.published_at) >= recentThreshold);
 
   return (
-    <AnimatePresence>
-      {videos.isOpen && (
-        <motion.div
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="fixed inset-0 z-[85] flex items-center justify-center bg-slate-950/55 p-2 backdrop-blur-sm sm:p-5"
-          onClick={videos.close}
-        >
-          <motion.section
-            initial={{ opacity: 0, y: 20, scale: 0.98 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 16, scale: 0.98 }}
-            transition={{ duration: 0.22 }}
-            onClick={(event) => event.stopPropagation()}
-            aria-label="Video discovery"
-            className="relative flex max-h-[94vh] w-full max-w-7xl flex-col overflow-hidden rounded-[1.8rem] border border-cyan-300/20 bg-[rgba(4,13,26,0.97)] shadow-[0_30px_120px_rgba(2,132,199,0.2)]"
-          >
+    <DockSheet open={videos.isOpen} onClose={videos.close} accent="amber" size="xl" zIndex={85} className="h-[min(86vh,56rem)]">
             <header className="relative border-b border-white/10 p-4 sm:px-7 sm:py-5">
               <div className="flex items-start justify-between gap-4">
                 <div>
@@ -302,18 +289,25 @@ export function VideosModal() {
                 </div>
               ) : filteredResults.length ? (
                 <>
-                  <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4">
+                  <motion.div
+                    key={`${videos.view}-${videos.query}`}
+                    variants={sheetListVariants}
+                    initial="hidden"
+                    animate="show"
+                    className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4"
+                  >
                     {filteredResults.map((video) => (
-                      <VideoCard
-                        key={video.id}
-                        video={video}
-                        isSaved={savedIds.has(video.id)}
-                        onOpen={() => void openVideo(video)}
-                        onSave={() => void toggleSave(video)}
-                        onRemove={() => void toggleSave(video)}
-                      />
+                      <motion.div key={video.id} variants={sheetItemVariants} whileHover={{ y: -6, scale: 1.015 }}>
+                        <VideoCard
+                          video={video}
+                          isSaved={savedIds.has(video.id)}
+                          onOpen={() => void openVideo(video)}
+                          onSave={() => void toggleSave(video)}
+                          onRemove={() => void toggleSave(video)}
+                        />
+                      </motion.div>
                     ))}
-                  </div>
+                  </motion.div>
                   {videos.view === "search" && videos.hasMore && (
                     <div className="mt-7 flex justify-center">
                       <button type="button" onClick={() => void videos.loadMore()} disabled={videos.loading} className="inline-flex items-center gap-2 rounded-full border border-cyan-300/25 bg-cyan-400/10 px-5 py-2.5 text-sm text-cyan-100 transition hover:bg-cyan-400/20 disabled:opacity-50">
@@ -331,9 +325,6 @@ export function VideosModal() {
                 </div>
               )}
             </main>
-          </motion.section>
-        </motion.div>
-      )}
-    </AnimatePresence>
+    </DockSheet>
   );
 }

@@ -15,6 +15,7 @@ import {
 
 import { useFiles } from "./FilesProvider";
 import type { StoredScreenshot } from "./types";
+import { DockSheet } from "@/components/dock/DockSheet";
 
 function formatTimestamp(isoString: string): string {
   try {
@@ -83,26 +84,7 @@ export function FilesModal() {
   };
 
   return (
-    <AnimatePresence>
-      {isOpen && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 sm:p-6 lg:p-8">
-          {/* Backdrop */}
-          <motion.div
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            exit={{ opacity: 0 }}
-            onClick={closeFiles}
-            className="absolute inset-0 bg-slate-950/80 backdrop-blur-md"
-          />
-
-          {/* Modal Container */}
-          <motion.div
-            initial={{ opacity: 0, scale: 0.94, y: 16 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.94, y: 16 }}
-            transition={{ duration: 0.25, ease: "easeOut" }}
-            className="relative flex h-[85vh] w-full max-w-5xl flex-col overflow-hidden rounded-[2.5rem] border border-white/15 bg-[rgba(8,14,28,0.85)] text-white shadow-[0_24px_80px_rgba(0,0,0,0.6),0_0_60px_rgba(56,189,248,0.12)] backdrop-blur-2xl"
-          >
+    <DockSheet open={isOpen} onClose={closeFiles} accent="sky" size="lg" zIndex={60} closeOnEscape={false} className="h-[min(84vh,54rem)]">
             {/* Top Glowing Accents */}
             <div className="pointer-events-none absolute left-0 top-0 h-1 w-full bg-gradient-to-r from-cyan-400 via-sky-300 to-blue-500 opacity-90" />
             <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top_right,rgba(56,189,248,0.12),transparent_40%),radial-gradient(circle_at_bottom_left,rgba(255,255,255,0.06),transparent_35%)]" />
@@ -316,10 +298,7 @@ export function FilesModal() {
                 </motion.div>
               )}
             </AnimatePresence>
-          </motion.div>
-        </div>
-      )}
-    </AnimatePresence>
+    </DockSheet>
   );
 }
 

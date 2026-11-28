@@ -19,7 +19,7 @@ from app.security.permission_manager import PermissionManager
 from app.security.secret_manager import SecretManager
 from app.services.system_service import SystemService
 from app.tools.manager import PlaceholderToolManager
-from app.web.search import SearXNGClient, WebContentExtractor
+from app.web.search import SearXNGClient, WebContentExtractor, build_search_client
 from app.workflow.engine import PlaceholderWorkflowEngine
 from app.browser.service import BrowserService
 from app.videos.command_router import VideoCommandRouter
@@ -65,21 +65,40 @@ class ApplicationContainer:
 
 
     def memory_manager(self) -> ChromaMemoryManager:
-        return ChromaMemoryManager(settings=self.settings)
+        if not hasattr(self, "_memory_manager"):
+            self._memory_manager = ChromaMemoryManager(settings=self.settings)
+        return self._memory_manager
 
     def database_engine(self) -> AsyncEngine:
-        from app.database.session import create_engine
-        return create_engine(self.settings)
+        # One engine (and connection pool) for the app's lifetime.
+        if not hasattr(self, "_database_engine"):
+            from app.database.session import create_engine
+            self._database_engine = create_engine(self.settings)
+        return self._database_engine
 
     def session_factory(self) -> async_sessionmaker[AsyncSession]:
-        from app.database.session import create_session_factory
-        return create_session_factory(self.database_engine())
+        if not hasattr(self, "_session_factory"):
+            from app.database.session import create_session_factory
+            self._session_factory = create_session_factory(self.database_engine())
+        return self._session_factory
 
     def history_store(self) -> ConversationHistoryStore:
         return ConversationHistoryStore(self.session_factory())
 
+    def auth_service(self) -> Any:
+        if not hasattr(self, "_auth_service"):
+            from app.auth.service import AuthService
+            self._auth_service = AuthService(
+                self.session_factory(), session_days=self.settings.auth_session_days
+            )
+        return self._auth_service
+
+    async def dispose(self) -> None:
+        if hasattr(self, "_database_engine"):
+            await self._database_engine.dispose()
+
     def web_search_client(self) -> SearXNGClient:
-        return SearXNGClient(self.settings.searxng_base_url)
+        return build_search_client(self.settings)
 
     def web_content_extractor(self) -> WebContentExtractor:
         return WebContentExtractor()

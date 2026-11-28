@@ -11,6 +11,10 @@ from app.videos.storage import SavedVideoStore
 logger = get_logger(__name__)
 
 
+def _owner(user_id: str | None) -> dict[str, str]:
+    return {"user_id": user_id} if user_id is not None else {}
+
+
 class VideoCommandRouter:
     """Routes discovery and saved-video commands through the video service."""
 
@@ -54,7 +58,9 @@ class VideoCommandRouter:
                 return
             self._selected[key] = selected_video
 
-    async def execute(self, text: str, conversation_id: str | None = None) -> str | None:
+    async def execute(
+        self, text: str, conversation_id: str | None = None, *, user_id: str | None = None
+    ) -> str | None:
         normalized = text.strip()
         key = conversation_id or "default"
         lowered = normalized.casefold()
@@ -70,12 +76,12 @@ class VideoCommandRouter:
                 video = results[0] if results else None
             if video is None:
                 return "Search for a video or open one before saving it."
-            saved = await self.store.save(video)
+            saved = await self.store.save(video, **_owner(user_id))
             return f"Saved “{saved.get('title', 'video')}” to Saved Videos."
 
         saved_match = re.search(r"\b(?:play|open)\s+my\s+saved\s+(.+)$", normalized, re.I)
         if saved_match:
-            matches = await self.store.list(query=saved_match.group(1).strip(" ."))
+            matches = await self.store.list(query=saved_match.group(1).strip(" ."), **_owner(user_id))
             return (
                 await self._open(matches[0], key)
                 if matches

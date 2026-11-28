@@ -1,122 +1,90 @@
-#
 
-## <span style="color: #FF6B6B">📋 Step 1: Initial Setup & Dependencies</span>
+## 1. One-time setup
 
-Initialize your Python virtual environment and install all dependencies:
+### Python and Node dependencies
+
+From the project root (`AetherAI/`):
 
 ```powershell
-cd AetherAI
-if (Test-Path .venv) { Remove-Item -Recurse -Force .venv }
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -e "./backend[dev]"
-cd frontend
-npm install
+.\.venv\Scripts\python.exe -m pip install --upgrade pip
+.\.venv\Scripts\python.exe -m pip install -e "./backend[dev]"
 ```
 
+```powershell
+cd frontend
+npm install
+cd ..
+```
 
-## <span style="color: #4ECDC4">🧠 Step 2: Pull the AI Model</span>
-
+### AI model
 
 ```powershell
 ollama pull qwen2.5:7b-instruct
 ```
 
 
-## <span style="color: #45B7D1">⚙️ Step 3: Start Ollama Server</span>
+## 2. Start everything (every day)
 
-Open a **new terminal** and run the Ollama server (can be run from any directory):
+Use one terminal per long-running service.
+
+### Terminal 1 — Docker services
 
 ```powershell
-# Kill any existing Ollama processes
-Get-Process ollama -ErrorAction SilentlyContinue | Stop-Process -Force
+docker compose -f docker/postgres/docker-compose.yml up -d
+docker compose -f docker/searxng/docker-compose.yml up -d
+```
 
-# Wait for port to be released
-Start-Sleep -Seconds 2
+Both containers restart automatically with Docker Desktop, so after the first
+time you usually only need Docker Desktop running. Check them with:
 
-# Start the Ollama server
+```powershell
+docker ps --filter name=aether-postgres --filter name=searxng
+```
+
+### Terminal 2 — Ollama
+
+Skip this if Ollama is already running in the system tray.
+
+```powershell
+Get-Process "ollama app", ollama -ErrorAction SilentlyContinue | Stop-Process -Force
 ollama serve
 ```
 
-## <span style="color: #95E1D3">🔍 Step 4: Start the SearXNG Web Search Server (Optional)</span>
-
-Open a **new terminal** and start the self-hosted SearXNG instance from the repo's Docker compose setup:
-
-```powershell
-cd docker/searxng
-docker compose up -d
-```
-
-To stop it later:
-
-```powershell
-cd docker/searxng
-docker compose down
-```
-
-> This starts a containerized SearXNG instance on port 8080 with the local configuration and secret key already set.
->
-> ✓ Verify it by opening `http://127.0.0.1:8080` in your browser.
-
-
----
-
-## <span style="color: #95E1D3">🖥️ Step 5: Start the Backend Server</span>
-
-Open a **third terminal**, navigate to the backend, and start the API:
+### Terminal 3 — Backend
 
 ```powershell
 cd backend
-..\.venv\Scripts\Activate.ps1
-$env:AETHER_BROWSER_HEADLESS="false"
-uvicorn app.main:create_app --factory --host 127.0.0.1 --port 8001
+..\.venv\Scripts\uvicorn.exe app.main:create_app --factory --host 127.0.0.1 --port 8001
 ```
 
-> 🔑 Keep this terminal open as well.
-> 
-> ✓ You'll see: `Uvicorn running on http://127.0.0.1:8001`
-> 
-> 💡 This ensures Playwright opens a visible Chromium window for browser commands.
->
-> 🎙️ On first startup, Faster-Whisper downloads the configured local `base` model. Wait until `/api/v1/voice/health` reports `"status": "ready"` before recording. Voice transcription then runs locally using CPU INT8; it does not use browser speech recognition or Google's speech service.
 
----
-
-## <span style="color: #FFE66D">🎨 Step 6: Start the Frontend Dev Server</span>
-
-Open a **fourth terminal** and start the frontend:
-
-```powershell
-cd frontend
-npm run dev
-```
-
-> 🌐 This will launch the browser dev server with hot reload.
-> 
-> ✓ You'll see a local URL like `http://localhost:5173`
-
----
-
-## <span style="color: #A8D8FF">🖥️ (Optional) Desktop App Mode</span>
-
-If you want to run as a native desktop app instead of browser:
+### Terminal 4 — Desktop app
 
 ```powershell
 cd frontend
 npm run tauri:dev
 ```
 
-> 🎯 This launches the Tauri desktop wrapper with hot reload.
+This starts the Vite dev server and opens the Aether desktop window with hot
+reload. (`npm run dev` alone opens a browser preview at `http://localhost:5173`,
+but desktop-only features such as the floating browser need `tauri:dev`.)
 
----
 
-## ✨ You're Done!
+## 4. Stop
 
-All systems running:
-- ✅ Ollama server (port 11434)
-- ✅ SearXNG web search server (port 8080, optional)
-- ✅ FastAPI backend (port 8001)
-- ✅ Frontend dev server (port 5173)
+- Desktop app and backend: `Ctrl+C` in their terminals.
+- Docker services (optional — they are light and keep your data):
 
-Open your browser and navigate to the frontend URL. Enjoy Aether AI!
+```powershell
+docker compose -f docker/postgres/docker-compose.yml stop
+docker compose -f docker/searxng/docker-compose.yml stop
+```
+
+
+- **Delete everything and start fresh:**
+
+```powershell
+docker compose -f docker/postgres/docker-compose.yml down -v
+Remove-Item -Recurse -Force backend\data
+```

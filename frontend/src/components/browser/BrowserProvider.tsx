@@ -84,6 +84,20 @@ export function BrowserProvider({ children }: BrowserProviderProps) {
         }
       );
       unlisten.push(unlistenUrlChanged);
+
+      // Real page-load progress from the native WebView (drives the loading bar).
+      const unlistenPageLoad = await listen<{ tab_id: string; url: string; status: string }>(
+        'browser-page-load',
+        (event) => {
+          const payload = event.payload;
+          if (!payload?.tab_id) return;
+          const current = useBrowserStore.getState();
+          if (current.state.activeTabId === payload.tab_id) {
+            current._setLoading(payload.status === 'started');
+          }
+        }
+      );
+      unlisten.push(unlistenPageLoad);
     }
 
     registerListeners().catch((err) =>

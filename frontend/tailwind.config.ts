@@ -36,6 +36,7 @@ const config = {
       fontFamily: {
         sans: ["Inter", "ui-sans-serif", "system-ui"],
         mono: ["JetBrains Mono", "ui-monospace", "SFMono-Regular"],
+        display: ["Orbitron", "Rajdhani", "Inter", "ui-sans-serif", "sans-serif"],
       },
       boxShadow: {
         glow: "0 0 40px rgba(45, 212, 191, 0.2)",

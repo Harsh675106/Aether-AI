@@ -92,10 +92,7 @@ describe("AetherVoiceEngine", () => {
     await engine.start();
     await vi.waitFor(() => expect(engine.getState().listening).toBe(true));
     MockMediaRecorder.latestInstance?.emitAudio();
-    await vi.waitFor(
-      () => expect(engine.getState().transcript).toBe("explain machine learning"),
-      { timeout: 4000 }
-    );
+    // Tapping the mic while listening sends the utterance immediately.
     await engine.toggle();
 
     await vi.waitFor(() =>
@@ -104,7 +101,47 @@ describe("AetherVoiceEngine", () => {
         expect.objectContaining({ source: "voice" })
       )
     );
+    expect(engine.getState().transcript).toBe("explain machine learning");
+    const transcribeCall = vi
+      .mocked(fetch)
+      .mock.calls.find(([input]) => String(input).endsWith("/voice/transcribe"));
+    expect(transcribeCall).toBeDefined();
     await engine.stop();
+  });
+
+  it("keeps listening after a recording with no recognizable speech", async () => {
+    vi.mocked(fetch).mockImplementation(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/voice/health")) {
+        return response({ status: "ready" });
+      }
+      if (url.endsWith("/voice/transcribe")) {
+        return response({ text: "", language: "en" });
+      }
+      return response({});
+    });
+    const sendMessage = vi.fn();
+    const engine = new AetherVoiceEngine({ chatTransport: { sendMessage } });
+
+    await engine.start();
+    await vi.waitFor(() => expect(engine.getState().listening).toBe(true));
+    MockMediaRecorder.latestInstance?.emitAudio();
+    await engine.toggle();
+
+    await vi.waitFor(() => expect(engine.getState().listening).toBe(true), { timeout: 3000 });
+    expect(engine.getState().phase).toBe("listening");
+    expect(engine.getState().error).toBeNull();
+    expect(sendMessage).not.toHaveBeenCalled();
+    await engine.stop();
+  });
+
+  it("splits long replies into short speech chunks", async () => {
+    const { splitTextForSpeech } = await import("./providers");
+    const longText = "This is a sentence. ".repeat(40);
+    const chunks = splitTextForSpeech(longText);
+    expect(chunks.length).toBeGreaterThan(1);
+    expect(chunks.every((chunk) => chunk.length <= 190)).toBe(true);
+    expect(chunks.join(" ").replace(/\s+/g, " ")).toBe(longText.trim());
   });
 
   it("reports microphone permission denial and releases the engine", async () => {

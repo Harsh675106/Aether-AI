@@ -1,24 +1,39 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
-import { Loader2 } from "lucide-react";
 
-import { useBrowserStore } from "@/stores/browserStore";
+import { isBrowserCoveredByOverlay, useBrowserStore } from "@/stores/browserStore";
+import { BrowserTabStrip } from "./BrowserTabStrip";
 import { FloatingToolbar } from "./FloatingToolbar";
 import "./browser.css";
+
+/** Stacking: above the dashboard (z-20 layer), dock sheets use 60–90. */
+const Z_NORMAL = 30;
+const Z_ABOVE_SHEETS = 95;
+const Z_ALWAYS_ON_TOP = 99999;
 
 export function BrowserWindow() {
   const {
     state: browserState,
     updateBounds,
     switchBrowserTab,
+    closeTab,
+    newTab,
     reload,
     goBack,
     goForward,
-    hideBrowser,
-    showBrowser,
     setWindowDragging,
     snapTo,
+    isLoading: isPageLoading,
+    overlayCount,
+    raisedAboveOverlays,
   } = useBrowserStore();
+  const coveredByOverlay = isBrowserCoveredByOverlay({ overlayCount, raisedAboveOverlays, state: browserState });
+  const zIndex = browserState.alwaysOnTop
+    ? Z_ALWAYS_ON_TOP
+    : overlayCount > 0 && raisedAboveOverlays
+      ? Z_ABOVE_SHEETS
+      : Z_NORMAL;
 
   const [position, setPosition] = useState(() => ({
     x: typeof window !== "undefined" ? Math.max(40, Math.floor((window.innerWidth - 980) / 2)) : 100,
@@ -40,17 +55,11 @@ export function BrowserWindow() {
   const dragPointerIdRef = useRef<number | null>(null);
   const dragPositionRef = useRef(position);
 
-  const getTabLabel = (url: string) => {
-    try {
-      return new URL(url).hostname.replace(/^www\./, "");
-    } catch {
-      return url;
-    }
-  };
-
-  // Sync actual Chromium webview bounds to match the content area rect
+  // Sync actual Chromium webview bounds to match the content area rect.
+  // Re-applying bounds also shows the native page, so skip it while a dock
+  // sheet covers the browser; the effect re-runs when the sheet goes away.
   const syncWebviewBounds = useCallback(() => {
-    if (!contentAreaRef.current) return;
+    if (!contentAreaRef.current || coveredByOverlay) return;
     const rect = contentAreaRef.current.getBoundingClientRect();
     if (rect.width > 20 && rect.height > 20) {
       void updateBounds(
@@ -60,7 +69,7 @@ export function BrowserWindow() {
         Math.round(rect.height)
       );
     }
-  }, [updateBounds]);
+  }, [updateBounds, coveredByOverlay]);
 
   const scheduleSyncBounds = useCallback(() => {
     if (animFrameRef.current !== null) {
@@ -322,7 +331,10 @@ export function BrowserWindow() {
     return null;
   }
 
-  return (
+  // Portal to <body>: inside the dashboard's z-20 layer the frame could never
+  // rise above a dock sheet, while the native page always paints on top —
+  // which split the browser across layers when opened from the Videos sheet.
+  return createPortal(
     <AnimatePresence>
       <motion.div
         ref={containerRef}
@@ -338,7 +350,7 @@ export function BrowserWindow() {
           top: `${position.y}px`,
           width: `${size.width}px`,
           height: `${size.height}px`,
-          zIndex: browserState.alwaysOnTop ? 99999 : 100,
+          zIndex,
         }}
         className="browser-glass relative flex flex-col overflow-hidden rounded-[2rem] border border-sky-400/40 text-white shadow-[0_24px_80px_rgba(0,0,0,0.8),0_0_60px_rgba(56,189,248,0.25)]"
       >
@@ -358,33 +370,22 @@ export function BrowserWindow() {
         <div className="browser-resize-handle browser-resize-handle-se" onMouseDown={(e) => handleResizeStart("se", e)} />
 
         {browserState.tabs.length > 0 && (
-          <div
-            className="flex min-h-9 items-center gap-1 overflow-x-auto border-b border-white/10 bg-slate-950/75 px-2 py-1"
-            aria-label="Browser tabs"
-          >
-            {browserState.tabs.map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => void switchBrowserTab(tab.id)}
-                className={`max-w-40 shrink-0 truncate rounded-lg border px-3 py-1 text-[10px] transition ${
-                  browserState.activeTabId === tab.id
-                    ? "border-sky-400/50 bg-sky-500/15 text-sky-100"
-                    : "border-transparent text-slate-400 hover:border-white/10 hover:bg-white/5 hover:text-white"
-                }`}
-                aria-pressed={browserState.activeTabId === tab.id}
-                title={tab.url}
-              >
-                {getTabLabel(tab.url)}
-              </button>
-            ))}
-          </div>
+          <BrowserTabStrip
+            tabs={browserState.tabs}
+            activeTabId={browserState.activeTabId}
+            isLoading={isLoading || isPageLoading}
+            onSelect={(tabId) => {
+              if (tabId !== browserState.activeTabId) void switchBrowserTab(tabId);
+            }}
+            onClose={(tabId) => void closeTab(tabId)}
+            onNewTab={() => void newTab()}
+          />
         )}
 
         {/* ── 1. Aether Custom Title Bar & 2. Navigation Toolbar ──────────────── */}
         <FloatingToolbar
           onDragStart={handleDragStart}
-          isLoading={isLoading}
+          isLoading={isLoading || isPageLoading}
           onRefresh={() => {
             setIsLoading(true);
             void reload();
@@ -402,13 +403,14 @@ export function BrowserWindow() {
           ref={contentAreaRef}
           className="relative flex-1 overflow-hidden bg-slate-950 rounded-b-[1.75rem]"
         >
-          {isLoading && (
+          {(isLoading || isPageLoading) && (
             <div className="absolute inset-x-0 top-0 z-20 h-1 overflow-hidden bg-sky-950/60">
               <div className="h-full w-full bg-gradient-to-r from-sky-400 via-cyan-300 to-blue-500 animate-[loading_1.5s_infinite]" />
             </div>
           )}
         </div>
       </motion.div>
-    </AnimatePresence>
+    </AnimatePresence>,
+    document.body
   );
 }

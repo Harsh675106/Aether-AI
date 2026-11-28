@@ -1,42 +1,291 @@
-import { useCallback, useState } from "react";
-import { motion } from "framer-motion";
-import { BrainCircuit, FolderOpen, Globe, Images, Video } from "lucide-react";
+import { useCallback, useMemo, useState, type ComponentType } from "react";
+import { createPortal } from "react-dom";
+import { AnimatePresence, motion } from "framer-motion";
+import {
+  Bell,
+  BrainCircuit,
+  FolderOpen,
+  Globe,
+  Images,
+  ListTodo,
+  Puzzle,
+  Settings2,
+  Video,
+  Wrench,
+} from "lucide-react";
 
 import { useImageSearch } from "@/components/image-search";
 import { useFiles } from "@/components/files";
-import { useBrowserStore } from "@/stores/browserStore";
 import { useVideoSearch } from "@/components/videos";
 import { PluginShowcaseModal } from "@/components/plugins/PluginShowcaseModal";
 import { MemoryModal } from "@/components/memory/MemoryModal";
+import { ToolsPanel } from "@/components/dock/panels/ToolsPanel";
+import { TasksPanel } from "@/components/dock/panels/TasksPanel";
+import { NotificationsPanel } from "@/components/dock/panels/NotificationsPanel";
+import { SettingsPanel } from "@/components/dock/panels/SettingsPanel";
+import { isAlertEvent } from "@/components/dock/panels/notificationUtils";
+import { useMonitoring } from "@/hooks/useMonitoring";
+import { useBrowserStore } from "@/stores/browserStore";
+import { originFromElement, useDockStore, type DockPanel } from "@/stores/dockStore";
+import { useMonitoringStore } from "@/stores/monitoringStore";
 
-const navItems = [
-  "Videos",
-  "Memory",
-  "Tools",
-  "Tasks",
-  "Plugins",
-  "Files",
-  "Notifications",
-  "Settings",
-];
+type DockItemId =
+  | "images"
+  | "browser"
+  | "videos"
+  | "memory"
+  | "tools"
+  | "tasks"
+  | "plugins"
+  | "files"
+  | "notifications"
+  | "settings";
+
+interface DockItem {
+  id: DockItemId;
+  label: string;
+  icon: ComponentType<{ className?: string }>;
+  /** rgb triplet used for glow / active highlight */
+  color: string;
+  iconTone: string;
+  title: string;
+  badge?: number;
+  active: boolean;
+  /** Live indicator dot (e.g. browser running) */
+  live?: boolean;
+  onActivate: () => void;
+}
+
+const DOCK_COLORS: Record<DockItemId, { color: string; iconTone: string }> = {
+  images: { color: "34, 211, 238", iconTone: "text-cyan-300" },
+  browser: { color: "56, 189, 248", iconTone: "text-sky-300" },
+  videos: { color: "251, 146, 60", iconTone: "text-orange-300" },
+  memory: { color: "167, 139, 250", iconTone: "text-violet-300" },
+  tools: { color: "45, 212, 191", iconTone: "text-teal-300" },
+  tasks: { color: "52, 211, 153", iconTone: "text-emerald-300" },
+  plugins: { color: "232, 121, 249", iconTone: "text-fuchsia-300" },
+  files: { color: "125, 211, 252", iconTone: "text-sky-200" },
+  notifications: { color: "251, 191, 36", iconTone: "text-amber-300" },
+  settings: { color: "148, 163, 184", iconTone: "text-slate-200" },
+};
+
+const dockVariants = {
+  hidden: { opacity: 0, y: 30, scale: 0.96 },
+  show: {
+    opacity: 1,
+    y: 0,
+    scale: 1,
+    transition: { type: "spring" as const, stiffness: 160, damping: 20, staggerChildren: 0.05, delayChildren: 0.15 },
+  },
+};
+
+const itemVariants = {
+  hidden: { opacity: 0, y: 22, scale: 0.6 },
+  show: { opacity: 1, y: 0, scale: 1, transition: { type: "spring" as const, stiffness: 420, damping: 22 } },
+};
+
+function DockButton({ item }: { item: DockItem }) {
+  const Icon = item.icon;
+  return (
+    <motion.button
+      type="button"
+      variants={itemVariants}
+      whileHover={{ y: -5, scale: 1.07 }}
+      whileTap={{ scale: 0.9, y: 0 }}
+      transition={{ type: "spring", stiffness: 500, damping: 22 }}
+      onClick={item.onActivate}
+      aria-label={item.title}
+      aria-pressed={item.active}
+      title={item.title}
+      style={{ ["--dock-color" as string]: `rgba(${item.color}, 0.65)` }}
+      className={`aether-dock-item group inline-flex items-center gap-2 rounded-full px-3 py-1.5 text-[10px] font-semibold uppercase tracking-[0.16em] transition-colors duration-300 ${
+        item.active ? "text-white" : "text-slate-200/85 hover:text-white"
+      }`}
+    >
+      {item.active && (
+        <motion.span
+          layoutId="aether-dock-active"
+          className="aether-dock-active"
+          transition={{ type: "spring", stiffness: 420, damping: 32 }}
+        />
+      )}
+      <span className="aether-dock-item__glow" aria-hidden="true" />
+      <motion.span
+        className="relative inline-flex"
+        whileHover={{ rotate: [0, -14, 12, -6, 0], scale: 1.15 }}
+        transition={{ duration: 0.55 }}
+      >
+        <Icon className={`h-4 w-4 ${item.iconTone} drop-shadow-[0_0_6px_currentColor]`} />
+        {item.live && (
+          <span className="absolute -right-1 -top-1 flex h-2 w-2">
+            <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75" />
+            <span className="relative inline-flex h-2 w-2 rounded-full bg-sky-400" />
+          </span>
+        )}
+      </motion.span>
+      <span className="relative">{item.label}</span>
+      <AnimatePresence mode="popLayout" initial={false}>
+        {item.badge ? (
+          <motion.span
+            key={item.badge}
+            initial={{ scale: 0, opacity: 0 }}
+            animate={{ scale: 1, opacity: 1 }}
+            exit={{ scale: 0, opacity: 0 }}
+            transition={{ type: "spring", stiffness: 600, damping: 18 }}
+            className="relative min-w-[18px] rounded-full px-1.5 py-px text-center text-[9px] font-bold tracking-normal text-slate-950"
+            style={{ background: `rgb(${item.color})`, boxShadow: `0 0 10px rgba(${item.color}, 0.8)` }}
+          >
+            {item.badge > 99 ? "99+" : item.badge}
+          </motion.span>
+        ) : null}
+      </AnimatePresence>
+      <span
+        className="pointer-events-none absolute inset-x-3 -bottom-px h-px origin-center scale-x-0 rounded-full opacity-0 transition duration-300 group-hover:scale-x-100 group-hover:opacity-100"
+        style={{ background: `linear-gradient(90deg, transparent, rgb(${item.color}), transparent)` }}
+      />
+    </motion.button>
+  );
+}
 
 export function BottomNavbar() {
-  const { openHistory, history } = useImageSearch();
-  const { openFiles, screenshots } = useFiles();
-  const { state: browserState, openBrowser, toggleBrowser } = useBrowserStore();
+  const imageSearch = useImageSearch();
+  const files = useFiles();
   const videoSearch = useVideoSearch();
+  const browserState = useBrowserStore((store) => store.state);
+  const openBrowser = useBrowserStore((store) => store.openBrowser);
+  const toggleBrowser = useBrowserStore((store) => store.toggleBrowser);
+  const activePanel = useDockStore((store) => store.active);
+  const togglePanel = useDockStore((store) => store.toggle);
+  const closePanel = useDockStore((store) => store.close);
+  const setOrigin = useDockStore((store) => store.setOrigin);
+  const { events } = useMonitoring();
+  const lastSeenAt = useMonitoringStore((store) => store.lastSeenAt);
+
   const [pluginsOpen, setPluginsOpen] = useState(false);
   const [memoryOpen, setMemoryOpen] = useState(false);
   const closePlugins = useCallback(() => setPluginsOpen(false), []);
   const closeMemory = useCallback(() => setMemoryOpen(false), []);
 
-  const handleBrowserClick = () => {
-    if (browserState.isOpen) {
-      void toggleBrowser();
-    } else {
-      void openBrowser("https://www.google.com");
-    }
-  };
+  const unreadAlerts = useMemo(
+    () => events.filter((event) => isAlertEvent(event) && event.timestamp > lastSeenAt).length,
+    [events, lastSeenAt]
+  );
+
+  const items: DockItem[] = useMemo(() => {
+    const closeOthers = (keep: DockItemId) => {
+      if (keep !== "images" && imageSearch.viewer.isOpen) imageSearch.close();
+      if (keep !== "videos" && videoSearch.isOpen) videoSearch.close();
+      if (keep !== "files" && files.isOpen) files.closeFiles();
+      if (keep !== "memory") setMemoryOpen(false);
+      if (keep !== "plugins") setPluginsOpen(false);
+      if (!["tools", "tasks", "notifications", "settings"].includes(keep)) closePanel();
+    };
+    const panel = (id: DockPanel) => () => {
+      closeOthers(id);
+      togglePanel(id);
+    };
+    const base: Array<Omit<DockItem, "color" | "iconTone">> = [
+      {
+        id: "images",
+        label: "Images",
+        icon: Images,
+        title: "Reopen image searches",
+        badge: imageSearch.history.length || undefined,
+        active: imageSearch.viewer.isOpen,
+        onActivate: () => {
+          closeOthers("images");
+          if (imageSearch.viewer.isOpen) imageSearch.close();
+          else void imageSearch.openHistory();
+        },
+      },
+      {
+        id: "browser",
+        label: "Browser",
+        icon: Globe,
+        title: browserState.isOpen ? (browserState.isVisible ? "Hide floating browser" : "Show floating browser") : "Open floating browser",
+        active: browserState.isOpen && browserState.isVisible,
+        live: browserState.isOpen,
+        onActivate: () => {
+          if (browserState.isOpen) void toggleBrowser();
+          else void openBrowser("https://www.google.com");
+        },
+      },
+      {
+        id: "videos",
+        label: "Videos",
+        icon: Video,
+        title: "Search and save videos",
+        active: videoSearch.isOpen,
+        onActivate: () => {
+          closeOthers("videos");
+          if (videoSearch.isOpen) videoSearch.close();
+          else videoSearch.open();
+        },
+      },
+      {
+        id: "memory",
+        label: "Memory",
+        icon: BrainCircuit,
+        title: "View and search Aether's memories",
+        active: memoryOpen,
+        onActivate: () => {
+          closeOthers("memory");
+          setMemoryOpen((open) => !open);
+        },
+      },
+      { id: "tools", label: "Tools", icon: Wrench, title: "What Aether can do", active: activePanel === "tools", onActivate: panel("tools") },
+      { id: "tasks", label: "Tasks", icon: ListTodo, title: "Your task list", active: activePanel === "tasks", onActivate: panel("tasks") },
+      {
+        id: "plugins",
+        label: "Plugins",
+        icon: Puzzle,
+        title: "Explore the Aether project stack",
+        active: pluginsOpen,
+        onActivate: () => {
+          closeOthers("plugins");
+          setPluginsOpen((open) => !open);
+        },
+      },
+      {
+        id: "files",
+        label: "Files",
+        icon: FolderOpen,
+        title: "Captured screenshots",
+        badge: files.screenshots.length || undefined,
+        active: files.isOpen,
+        onActivate: () => {
+          closeOthers("files");
+          if (files.isOpen) files.closeFiles();
+          else files.openFiles();
+        },
+      },
+      {
+        id: "notifications",
+        label: "Alerts",
+        icon: Bell,
+        title: "Notifications",
+        badge: unreadAlerts || undefined,
+        active: activePanel === "notifications",
+        onActivate: panel("notifications"),
+      },
+      { id: "settings", label: "Settings", icon: Settings2, title: "Preferences", active: activePanel === "settings", onActivate: panel("settings") },
+    ];
+    return base.map((item) => ({ ...item, ...DOCK_COLORS[item.id] }));
+  }, [
+    activePanel,
+    browserState.isOpen,
+    browserState.isVisible,
+    closePanel,
+    files,
+    imageSearch,
+    memoryOpen,
+    openBrowser,
+    pluginsOpen,
+    toggleBrowser,
+    togglePanel,
+    unreadAlerts,
+    videoSearch,
+  ]);
 
   return (
     <>
@@ -47,161 +296,42 @@ export function BottomNavbar() {
         }
       `}</style>
 
+      {createPortal(
       <motion.nav
-        initial={{ opacity: 0, y: 18 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.8, ease: "easeOut" }}
-        className="absolute left-6 right-6 bottom-3 z-40 mx-auto flex max-w-[calc(100vw-3rem)] flex-wrap items-center justify-center gap-3 rounded-[3rem] border border-white/20 bg-[rgba(10,16,32,0.10)] px-4 py-3 shadow-[0_32px_120px_rgba(8,15,30,0.28)] backdrop-blur-sm"
-        style={{
-          backgroundImage:
-            "linear-gradient(180deg, rgba(255,255,255,0.05), rgba(255,255,255,0.01))",
-          border: "1px solid rgba(255,255,255,0.22)",
+        variants={dockVariants}
+        initial="hidden"
+        animate="show"
+        className="aether-panel pointer-events-auto fixed inset-x-0 bottom-4 z-[95] mx-auto flex w-fit max-w-[calc(100vw-3rem)] items-center justify-center rounded-full px-2 py-1.5"
+        aria-label="Aether dock"
+        // Remember which button was pressed so its panel grows out of it.
+        onClickCapture={(event) => {
+          const button = (event.target as Element).closest("button");
+          setOrigin(originFromElement(button));
         }}
       >
-        <div className="pointer-events-none absolute inset-0 rounded-[3rem]">
-          <div className="absolute inset-0 rounded-[3rem] border border-white/25 shadow-[0_0_24px_rgba(255,255,255,0.12),0_0_48px_rgba(56,189,248,0.14)]" />
+        <div className="pointer-events-none absolute inset-0 overflow-hidden rounded-full">
           <div
-            className="absolute inset-[-2px] rounded-[3rem] bg-[conic-gradient(from_0deg,transparent_0deg_280deg,rgba(56,189,248,0.72)_280deg_296deg,rgba(255,255,255,0.7)_296deg_302deg,transparent_302deg_360deg)] opacity-80 blur-[8px]"
+            className="absolute inset-x-[15%] -bottom-px h-px bg-gradient-to-r from-transparent via-cyan-300/70 to-transparent"
             style={{ animation: "bottomPulse 9s linear infinite" }}
           />
+          <div className="absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/25 to-transparent" />
         </div>
 
-        <div className="relative flex flex-wrap items-center justify-center gap-6 text-[11px] uppercase tracking-[0.28em] text-slate-200">
-          {/* Images History Button */}
-          <button
-            type="button"
-            onClick={() => void openHistory()}
-            className="group relative inline-flex items-center gap-2 rounded-full border border-white/10 bg-slate-950/15 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.3em] text-white transition duration-300 ease-in-out hover:border-white/30 hover:bg-slate-950/25 hover:text-white hover:shadow-[0_0_18px_rgba(56,189,248,0.28)]"
-            aria-label="Reopen image history"
-            title="Reopen stored image requests"
-          >
-            <Images className="h-4 w-4 text-cyan-300" />
-            Images{history.length ? ` (${history.length})` : ""}
-            <span className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 scale-x-0 rounded-full bg-gradient-to-r from-white via-cyan-300 to-blue-500 opacity-0 transition duration-300 ease-in-out group-hover:scale-x-100 group-hover:opacity-90" />
-          </button>
-
-          {/* Browser Button */}
-          <button
-            type="button"
-            onClick={handleBrowserClick}
-            className={`group relative inline-flex items-center gap-2 rounded-full border px-3.5 py-2 text-[11px] font-semibold uppercase tracking-[0.3em] transition duration-300 ease-in-out ${
-              browserState.isOpen && browserState.isVisible
-                ? "border-sky-400/60 bg-sky-500/20 text-sky-200 shadow-[0_0_20px_rgba(56,189,248,0.35)]"
-                : browserState.isOpen && !browserState.isVisible
-                ? "border-indigo-400/40 bg-indigo-500/15 text-indigo-200 hover:border-indigo-400/60 hover:bg-indigo-500/25"
-                : "border-sky-400/30 bg-sky-950/20 text-sky-200 hover:border-sky-400/60 hover:bg-sky-950/40 hover:text-white hover:shadow-[0_0_20px_rgba(56,189,248,0.35)]"
-            }`}
-            aria-label="Open browser window"
-            title={
-              browserState.isOpen && browserState.isVisible
-                ? "Hide floating browser"
-                : browserState.isOpen
-                ? "Show floating browser"
-                : "Open floating browser"
-            }
-          >
-            <Globe
-              className={`h-4 w-4 ${
-                browserState.isOpen && browserState.isVisible
-                  ? "text-sky-300"
-                  : browserState.isOpen
-                  ? "text-indigo-300"
-                  : "text-sky-400"
-              }`}
-            />
-            Browser{browserState.isOpen && !browserState.isVisible ? " (hidden)" : ""}
-            {browserState.isOpen && browserState.isVisible && (
-              <span className="relative flex h-2 w-2">
-                <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-sky-400 opacity-75" />
-                <span className="relative inline-flex h-2 w-2 rounded-full bg-sky-500" />
-              </span>
-            )}
-            <span className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 scale-x-0 rounded-full bg-gradient-to-r from-cyan-400 via-sky-300 to-blue-500 opacity-0 transition duration-300 ease-in-out group-hover:scale-x-100 group-hover:opacity-100" />
-          </button>
-
-          {navItems.map((item) => {
-            if (item === "Videos") {
-              return (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={() => videoSearch.open()}
-                  className="group relative inline-flex items-center gap-2 rounded-full border border-white/10 bg-slate-950/15 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.3em] text-white transition duration-300 ease-in-out hover:border-white/30 hover:bg-slate-950/25 hover:text-white hover:shadow-[0_0_18px_rgba(56,189,248,0.28)]"
-                  aria-label="Open video search"
-                  title="Search and save videos"
-                >
-                  <Video className="h-4 w-4 text-cyan-300" />
-                  Videos
-                  <span className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 scale-x-0 rounded-full bg-gradient-to-r from-white via-cyan-300 to-blue-500 opacity-0 transition duration-300 ease-in-out group-hover:scale-x-100 group-hover:opacity-90" />
-                </button>
-              );
-            }
-            if (item === "Plugins") {
-              return (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={() => setPluginsOpen(true)}
-                  className="group relative inline-flex items-center gap-2 rounded-full border border-fuchsia-300/15 bg-slate-950/15 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.3em] text-white transition duration-300 ease-in-out hover:border-fuchsia-200/35 hover:bg-fuchsia-400/[0.08] hover:text-white hover:shadow-[0_0_20px_rgba(217,70,239,0.16)]"
-                  aria-label="Explore Aether plugins and technologies"
-                  title="Explore the Aether project stack"
-                >
-                  <span className="flex h-4 w-4 items-center justify-center rounded-md border border-fuchsia-200/30 bg-gradient-to-br from-fuchsia-300/30 to-cyan-300/20 text-[9px] font-black text-fuchsia-100">
-                    A
-                  </span>
-                  Plugins
-                  <span className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 scale-x-0 rounded-full bg-gradient-to-r from-fuchsia-300 via-cyan-200 to-blue-400 opacity-0 transition duration-300 ease-in-out group-hover:scale-x-100 group-hover:opacity-90" />
-                </button>
-              );
-            }
-            if (item === "Memory") {
-              return (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={() => setMemoryOpen(true)}
-                  className="group relative inline-flex items-center gap-2 rounded-full border border-violet-300/15 bg-slate-950/15 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.3em] text-white transition duration-300 ease-in-out hover:border-violet-200/35 hover:bg-violet-400/[0.08] hover:shadow-[0_0_20px_rgba(167,139,250,0.18)]"
-                  aria-label="Open Aether memory"
-                  title="View and search Aether's memories"
-                >
-                  <BrainCircuit className="h-4 w-4 text-violet-200" />
-                  Memory
-                  <span className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 scale-x-0 rounded-full bg-gradient-to-r from-violet-300 via-cyan-200 to-blue-400 opacity-0 transition duration-300 ease-in-out group-hover:scale-x-100 group-hover:opacity-90" />
-                </button>
-              );
-            }
-            if (item === "Files") {
-              return (
-                <button
-                  key={item}
-                  type="button"
-                  onClick={openFiles}
-                  className="group relative inline-flex items-center gap-2 rounded-full border border-sky-400/30 bg-sky-950/20 px-3.5 py-2 text-[11px] font-semibold uppercase tracking-[0.3em] text-sky-200 transition duration-300 ease-in-out hover:border-sky-400/60 hover:bg-sky-950/40 hover:text-white hover:shadow-[0_0_20px_rgba(56,189,248,0.35)]"
-                  aria-label="Open files and memory screenshots"
-                  title="View captured screenshots in memory"
-                >
-                  <FolderOpen className="h-4 w-4 text-sky-400" />
-                  Files{screenshots.length ? ` (${screenshots.length})` : ""}
-                  <span className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 scale-x-0 rounded-full bg-gradient-to-r from-cyan-400 via-sky-300 to-blue-500 opacity-0 transition duration-300 ease-in-out group-hover:scale-x-100 group-hover:opacity-100" />
-                </button>
-              );
-            }
-
-            return (
-              <button
-                key={item}
-                type="button"
-                className="group relative rounded-full border border-white/10 bg-slate-950/15 px-3 py-2 text-[11px] font-semibold uppercase tracking-[0.3em] text-white transition duration-300 ease-in-out hover:border-white/30 hover:bg-slate-950/25 hover:text-white hover:shadow-[0_0_18px_rgba(56,189,248,0.28)]"
-              >
-                {item}
-                <span className="pointer-events-none absolute inset-x-0 bottom-0 h-0.5 scale-x-0 rounded-full bg-gradient-to-r from-white via-cyan-300 to-blue-500 opacity-0 transition duration-300 ease-in-out group-hover:scale-x-100 group-hover:opacity-90" />
-              </button>
-            );
-          })}
+        <div className="relative flex flex-wrap items-center justify-center gap-0.5">
+          {items.map((item) => (
+            <DockButton key={item.id} item={item} />
+          ))}
         </div>
-      </motion.nav>
+      </motion.nav>,
+        document.body
+      )}
+
       <PluginShowcaseModal isOpen={pluginsOpen} onClose={closePlugins} />
       <MemoryModal isOpen={memoryOpen} onClose={closeMemory} />
+      <ToolsPanel open={activePanel === "tools"} onClose={closePanel} />
+      <TasksPanel open={activePanel === "tasks"} onClose={closePanel} />
+      <NotificationsPanel open={activePanel === "notifications"} onClose={closePanel} />
+      <SettingsPanel open={activePanel === "settings"} onClose={closePanel} />
     </>
   );
 }

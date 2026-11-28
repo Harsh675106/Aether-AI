@@ -1,0 +1,30 @@
+# Aether's application database (accounts, sessions, chat history).
+#
+#   docker compose -f docker/postgres/docker-compose.yml up -d
+#
+# Credentials come from docker/postgres/.env (git-ignored). The port is bound
+# to 127.0.0.1 only, so the database is not reachable from the network.
+# Host port 5433 is used because 5432 is commonly taken by other projects.
+name: aether
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: aether-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-aether}
+      POSTGRES_USER: ${POSTGRES_USER:-aether}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in docker/postgres/.env}
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5433}:5432"
+    volumes:
+      - aether-postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+volumes:
+  aether-postgres-data:

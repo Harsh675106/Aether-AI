@@ -40,3 +40,7 @@ logs/*
 .DS_Store
 Thumbs.db
 
+
+# Runtime user data (vector store, screenshots, local SQLite, browser profiles).
+# Accounts and chat history live in PostgreSQL; nothing here belongs in git.
+backend/data/

@@ -15,6 +15,7 @@ import {
 import { useImageSearch } from "./ImageSearchProvider";
 import { publishVoiceMonitoringEvent } from "@/voice/monitoring";
 import { openExternalLink } from "@/components/chat/Markdown/blocks/CustomLink";
+import { DockSheet } from "@/components/dock/DockSheet";
 
 function publishImageEvent(event_type: string, title: string, description: string, details: Record<string, unknown>) {
   publishVoiceMonitoringEvent({
@@ -110,13 +111,17 @@ export function ImageSearchModal() {
     });
 
     try {
-      const downloadUrl = API_URL + "/images/download?url=" + encodeURIComponent(activeImage.image_url);
+      // Fetched (not a plain link) so the request carries the session token.
+      const response = await fetch(API_URL + "/images/download?url=" + encodeURIComponent(activeImage.image_url));
+      if (!response.ok) throw new Error(`Download failed: ${response.status}`);
+      const objectUrl = URL.createObjectURL(await response.blob());
       const link = document.createElement("a");
-      link.href = downloadUrl;
+      link.href = objectUrl;
       link.download = safeFilename(activeImage.title) + ".jpg";
       document.body.appendChild(link);
       link.click();
       link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(objectUrl), 10_000);
     } catch {
       await openExternalLink(activeImage.image_url);
     }
@@ -173,24 +178,7 @@ export function ImageSearchModal() {
   }, [activeImage]);
 
   return (
-    <AnimatePresence>
-      {viewer.isOpen && (
-        <motion.div
-          key="image-search-modal"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          className="fixed inset-0 z-[90] flex items-center justify-center bg-transparent p-3 sm:p-6"
-          onClick={close}
-        >
-          <motion.div
-            initial={{ opacity: 0, y: 24, scale: 0.96 }}
-            animate={{ opacity: 1, y: 0, scale: 1 }}
-            exit={{ opacity: 0, y: 20, scale: 0.96 }}
-            transition={{ duration: 0.28, ease: "easeOut" }}
-            onClick={(event) => event.stopPropagation()}
-            className="relative flex max-h-[92vh] w-full max-w-7xl flex-col overflow-hidden rounded-[2rem] border border-cyan-300/20 bg-[rgba(4,16,28,0.93)] shadow-[0_30px_120px_rgba(2,132,199,0.22)]"
-          >
+    <DockSheet open={viewer.isOpen} onClose={close} accent="cyan" size="xl" zIndex={90} closeOnEscape={false} className="h-[min(86vh,56rem)]">
             <div className="pointer-events-none absolute inset-0 bg-[radial-gradient(circle_at_top,_rgba(56,189,248,0.12),transparent_40%),radial-gradient(circle_at_bottom_right,_rgba(59,130,246,0.1),transparent_28%)]" />
             <div className="relative flex items-center justify-between gap-3 border-b border-white/10 px-4 py-3 sm:px-6">
               <div className="flex items-center gap-4 min-w-0">
@@ -462,9 +450,6 @@ export function ImageSearchModal() {
                 </div>
               </div>
             </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+    </DockSheet>
   );
 }

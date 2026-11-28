@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 from app.api.dependencies import get_container
+from app.auth.dependencies import get_current_user
 from app.core.container import ApplicationContainer
 from app.core.logging import get_logger
 from app.voice.commands import VoiceCommandExecutor
 from app.voice.schemas import VoiceHealthResponse, VoiceTranscriptionResponse
 from app.voice.service import VoiceService, VoiceTranscriptionBusyError
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 
 logger = get_logger(__name__)
 
@@ -39,12 +40,25 @@ async def voice_health(
     )
 
 
-@router.post("/transcribe", response_model=VoiceTranscriptionResponse)
+@router.post(
+    "/transcribe",
+    response_model=VoiceTranscriptionResponse,
+    dependencies=[Depends(get_current_user)],
+)
 async def transcribe_audio(
     file: UploadFile = File(...),  # noqa: B008
+    language: str | None = Form(None),  # noqa: B008
+    mode: str | None = Form(None),  # noqa: B008
     container: ApplicationContainer = Depends(get_container),  # noqa: B008
 ) -> VoiceTranscriptionResponse:
-    """Transcribe user-recorded speech audio using local Faster-Whisper."""
+    """Transcribe user-recorded speech audio using local Faster-Whisper.
+
+    Optional form fields:
+    - ``language``: ISO-639-1 hint such as ``en`` or ``hi`` (``auto``/empty = detect).
+    - ``mode``: ``final`` (default, waits for the model) or ``partial`` (live preview,
+      greedy decoding, returns 429 immediately if the model is busy).
+    """
+    transcription_mode = "partial" if (mode or "").strip().lower() == "partial" else "final"
     if not file.filename:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -68,7 +82,12 @@ async def transcribe_audio(
             )
 
         voice_service = VoiceService.get_instance(container.settings)
-        result = await voice_service.transcribe_audio_bytes(content, filename=file.filename)
+        result = await voice_service.transcribe_audio_bytes(
+            content,
+            filename=file.filename,
+            language=language,
+            mode=transcription_mode,
+        )
         return result
     except HTTPException:
         raise
@@ -91,7 +110,7 @@ async def transcribe_audio(
         ) from exc
 
 
-@router.post("/execute")
+@router.post("/execute", dependencies=[Depends(get_current_user)])
 async def execute_voice_command(transcript: str) -> dict[str, str | bool | None]:
     """Execute a structured voice command (e.g. 'open calculator', 'what is today's date')."""
     cmd = VoiceCommandExecutor.execute(transcript)

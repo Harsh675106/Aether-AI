@@ -1,5 +1,21 @@
-use crate::browser::window::{ensure_webview, select_or_create_tab, BrowserWindowManager};
+use crate::browser::window::{
+    clear_tabs, create_tab, ensure_webview, remove_tab, retain_only_tab, select_or_create_tab,
+    BrowserWindowManager,
+};
+use std::time::Duration;
 use tauri::{AppHandle, LogicalPosition, LogicalSize, Manager, State};
+
+fn active_webview(
+    app: &AppHandle,
+    state: &State<'_, BrowserWindowManager>,
+) -> Result<tauri::Webview, String> {
+    let tab_id = state
+        .get_state()
+        .active_tab_id
+        .ok_or_else(|| "The floating browser has no open tab".to_string())?;
+    app.get_webview(&tab_id)
+        .ok_or_else(|| "The floating browser tab is not attached yet".to_string())
+}
 
 fn sync_tabs(
     app: &AppHandle,
@@ -38,6 +54,35 @@ fn set_tab_visibility(
     Ok(())
 }
 
+/// Destroy the native WebViews behind closed tabs. A hidden WebView2 keeps
+/// running (and playing audio), so closed tabs must really be torn down.
+fn destroy_tabs(app: &AppHandle, state: &State<'_, BrowserWindowManager>, tab_ids: &[String]) {
+    for tab_id in tab_ids {
+        state.clear_script(tab_id);
+        if let Some(webview) = app.get_webview(tab_id) {
+            let _ = webview.hide();
+            let _ = webview.close();
+        }
+    }
+}
+
+/// After tabs were removed, show the (possibly new) active tab, creating its
+/// WebView when it never had one, and hide everything else.
+fn refresh_tabs_after_close(
+    app: &AppHandle,
+    browser_state: &crate::browser::window::BrowserWindowState,
+) -> Result<(), String> {
+    if browser_state.is_open
+        && browser_state.visible
+        && browser_state.width > 0.0
+        && browser_state.height > 0.0
+    {
+        sync_tabs(app, browser_state)
+    } else {
+        set_tab_visibility(app, browser_state, false)
+    }
+}
+
 #[tauri::command]
 pub async fn browser_open(
     app: AppHandle,
@@ -47,6 +92,7 @@ pub async fn browser_open(
     width: Option<f64>,
     height: Option<f64>,
     always_on_top: Option<bool>,
+    script: Option<String>,
     state: State<'_, BrowserWindowManager>,
 ) -> Result<crate::browser::window::BrowserWindowState, String> {
     let target_url = if url.trim().is_empty() {
@@ -54,7 +100,7 @@ pub async fn browser_open(
     } else {
         url.trim().to_string()
     };
-    let _parsed_url = target_url
+    let parsed_url = target_url
         .parse::<tauri::Url>()
         .map_err(|error| format!("Invalid browser tab URL: {error}"))?;
     let (px, py, pw, ph, active_tab_id) = {
@@ -95,6 +141,17 @@ pub async fn browser_open(
     {
         for tab in &browser_state.tabs {
             ensure_webview(&app, &tab.id, &tab.url, px, py, pw, ph, &active_tab_id)?;
+        }
+    }
+
+    // A follow-up script (e.g. "play the first result") runs after the next
+    // page load. A reused tab would not reload on its own, so force it.
+    if let Some(script) = script.filter(|script| !script.trim().is_empty()) {
+        state.queue_script(&active_tab_id, script);
+        if let Some(webview) = app.get_webview(&active_tab_id) {
+            webview
+                .navigate(parsed_url)
+                .map_err(|error| error.to_string())?;
         }
     }
     Ok(state.get_state())
@@ -146,6 +203,7 @@ pub async fn browser_set_dragging(
 pub async fn browser_navigate(
     app: AppHandle,
     url: String,
+    script: Option<String>,
     state: State<'_, BrowserWindowManager>,
 ) -> Result<(), String> {
     let target_url = if url.trim().is_empty() {
@@ -180,6 +238,10 @@ pub async fn browser_navigate(
         browser_state.minimized = false;
         tab_id
     };
+
+    if let Some(script) = script.filter(|script| !script.trim().is_empty()) {
+        state.queue_script(&active_tab_id, script);
+    }
 
     if let Some(webview) = app.get_webview(&active_tab_id) {
         webview
@@ -242,16 +304,14 @@ pub async fn browser_maximize(
     set_tab_visibility(&app, &state.get_state(), true)
 }
 
+/// Closing the browser window closes all of its tabs, like a desktop browser.
+/// Use `browser_hide` / `browser_minimize` to keep tabs alive in the background.
 #[tauri::command]
 pub async fn browser_close(
     app: AppHandle,
     state: State<'_, BrowserWindowManager>,
 ) -> Result<(), String> {
-    state.update_state(|st| {
-        st.is_open = false;
-        st.visible = false;
-    });
-    set_tab_visibility(&app, &state.get_state(), false)
+    browser_close_all_tabs(app, state).await.map(|_| ())
 }
 
 #[tauri::command]
@@ -396,8 +456,168 @@ pub async fn browser_switch_tab(
 #[tauri::command]
 pub async fn browser_snap(
     app: AppHandle,
-    _position: String,
+    position: String,
     state: State<'_, BrowserWindowManager>,
 ) -> Result<(), String> {
+    // Geometry for snap positions is computed by the React BrowserWindow,
+    // which then calls browser_update_bounds; here we only make sure it shows.
+    let _ = position;
     browser_show(app, state).await
+}
+
+/// Run JavaScript in the active floating-browser tab (fire-and-forget).
+#[tauri::command]
+pub async fn browser_eval(
+    app: AppHandle,
+    script: String,
+    state: State<'_, BrowserWindowManager>,
+) -> Result<(), String> {
+    let webview = active_webview(&app, &state)?;
+    webview.eval(script).map_err(|error| error.to_string())
+}
+
+/// Run a synchronous JavaScript expression in the active tab and return its
+/// JSON-serialised result (used for reading page text, links, media state).
+#[tauri::command]
+pub async fn browser_eval_result(
+    app: AppHandle,
+    script: String,
+    state: State<'_, BrowserWindowManager>,
+) -> Result<String, String> {
+    let webview = active_webview(&app, &state)?;
+    let (sender, receiver) = tokio::sync::oneshot::channel::<String>();
+    let sender = std::sync::Mutex::new(Some(sender));
+    webview
+        .eval_with_callback(script, move |result| {
+            if let Ok(mut guard) = sender.lock() {
+                if let Some(tx) = guard.take() {
+                    let _ = tx.send(result);
+                }
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    match tokio::time::timeout(Duration::from_secs(6), receiver).await {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(_)) => Err("The page script did not return a result".to_string()),
+        Err(_) => Err("Timed out waiting for the page script".to_string()),
+    }
+}
+
+/// Queue JavaScript to run in the active tab after its next page load finishes
+/// (e.g. "open YouTube results, then play the first video").
+#[tauri::command]
+pub async fn browser_queue_script(
+    script: String,
+    state: State<'_, BrowserWindowManager>,
+) -> Result<(), String> {
+    let tab_id = state
+        .get_state()
+        .active_tab_id
+        .ok_or_else(|| "The floating browser has no open tab".to_string())?;
+    state.queue_script(&tab_id, script);
+    Ok(())
+}
+
+/// Open `url` in a new tab (never reusing an existing tab).
+#[tauri::command]
+pub async fn browser_new_tab(
+    app: AppHandle,
+    url: String,
+    state: State<'_, BrowserWindowManager>,
+) -> Result<crate::browser::window::BrowserWindowState, String> {
+    let target_url = if url.trim().is_empty() {
+        "https://www.google.com".to_string()
+    } else {
+        url.trim().to_string()
+    };
+    target_url
+        .parse::<tauri::Url>()
+        .map_err(|error| format!("Invalid browser tab URL: {error}"))?;
+    {
+        let mut st = state.state.lock().map_err(|e| e.to_string())?;
+        create_tab(&mut st, &target_url);
+        st.visible = true;
+        st.is_open = true;
+        st.minimized = false;
+    }
+    let browser_state = state.get_state();
+    let has_existing_webview = browser_state
+        .tabs
+        .iter()
+        .any(|tab| app.get_webview(&tab.id).is_some());
+    if has_existing_webview && browser_state.width > 0.0 && browser_state.height > 0.0 {
+        sync_tabs(&app, &browser_state)?;
+    }
+    Ok(state.get_state())
+}
+
+/// Close a tab (the active one when `tab_id` is omitted) and activate a neighbour.
+#[tauri::command]
+pub async fn browser_close_tab(
+    app: AppHandle,
+    tab_id: Option<String>,
+    state: State<'_, BrowserWindowManager>,
+) -> Result<crate::browser::window::BrowserWindowState, String> {
+    let closing_id = {
+        let mut st = state.state.lock().map_err(|e| e.to_string())?;
+        let closing_id = tab_id
+            .or_else(|| st.active_tab_id.clone())
+            .ok_or_else(|| "There is no browser tab to close".to_string())?;
+        remove_tab(&mut st, &closing_id)?;
+        closing_id
+    };
+    destroy_tabs(&app, &state, std::slice::from_ref(&closing_id));
+    let browser_state = state.get_state();
+    refresh_tabs_after_close(&app, &browser_state)?;
+    Ok(browser_state)
+}
+
+/// Close every tab except `tab_id` (the active tab when omitted).
+#[tauri::command]
+pub async fn browser_close_other_tabs(
+    app: AppHandle,
+    tab_id: Option<String>,
+    state: State<'_, BrowserWindowManager>,
+) -> Result<crate::browser::window::BrowserWindowState, String> {
+    let removed = {
+        let mut st = state.state.lock().map_err(|e| e.to_string())?;
+        let keep_id = tab_id
+            .or_else(|| st.active_tab_id.clone())
+            .ok_or_else(|| "There is no browser tab to keep".to_string())?;
+        retain_only_tab(&mut st, &keep_id)?
+    };
+    destroy_tabs(&app, &state, &removed);
+    let browser_state = state.get_state();
+    refresh_tabs_after_close(&app, &browser_state)?;
+    Ok(browser_state)
+}
+
+/// Close every tab; the floating browser closes with its last tab.
+#[tauri::command]
+pub async fn browser_close_all_tabs(
+    app: AppHandle,
+    state: State<'_, BrowserWindowManager>,
+) -> Result<crate::browser::window::BrowserWindowState, String> {
+    let removed = {
+        let mut st = state.state.lock().map_err(|e| e.to_string())?;
+        clear_tabs(&mut st)
+    };
+    destroy_tabs(&app, &state, &removed);
+    Ok(state.get_state())
+}
+
+/// Set the page zoom of every tab (1.0 = 100%).
+#[tauri::command]
+pub async fn browser_set_zoom(
+    app: AppHandle,
+    factor: f64,
+    state: State<'_, BrowserWindowManager>,
+) -> Result<(), String> {
+    let factor = factor.clamp(0.25, 5.0);
+    for tab in state.get_state().tabs {
+        if let Some(webview) = app.get_webview(&tab.id) {
+            webview.set_zoom(factor).map_err(|error| error.to_string())?;
+        }
+    }
+    Ok(())
 }
